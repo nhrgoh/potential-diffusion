@@ -192,9 +192,9 @@ class PotentialBasedTrainer:
             # Add smoothness energy
             smoothness_energy = self._compute_smoothness_energy(q)
             
-            # Total energy
+            # Total energy with stronger obstacle avoidance
             total_energy = (model_energy + 
-                          obstacle_energy * 10.0 +  # Strong obstacle avoidance
+                          obstacle_energy * 15.0 +  # Stronger obstacle avoidance
                           track_energy * 2.0 + 
                           smoothness_energy * 1.0)
             
@@ -233,6 +233,7 @@ class PotentialBasedTrainer:
         energy = torch.zeros(q.shape[0], device=self.device)
         
         for b in range(q.shape[0]):
+            batch_energy = 0.0
             for obs_idx in range(obstacles.shape[1]):
                 if mask[b, obs_idx]:
                     obs_pos = obstacles[b, obs_idx, :2]
@@ -242,10 +243,13 @@ class PotentialBasedTrainer:
                     diff = q[b] - obs_pos.unsqueeze(0)  # [T, 2]
                     dist = torch.norm(diff, dim=-1)  # [T]
                     
-                    # Exponential repulsion (very strong close to obstacle)
-                    safety_margin = 4.0  # Clear boundary
+                    # Strong exponential repulsion when close
+                    safety_margin = 3.5  
                     repulsion = torch.exp(-(dist - obs_radius) / safety_margin)
-                    energy[b] += repulsion.sum()
+                    obs_energy = repulsion.sum()
+                    batch_energy += obs_energy
+            
+            energy[b] = batch_energy
         
         return energy
     
@@ -289,7 +293,7 @@ class PotentialBasedTrainer:
         return smoothness_energy
     
     def _initialize_racing_paths(self, batch_size, context):
-        """Initialize with racing line approximation."""
+        """Initialize with racing line approximation for consistent directional flow."""
         shape = (batch_size, cfg.trajectory_length, cfg.state_dim)
         q = torch.zeros(shape, device=self.device)
         
@@ -300,38 +304,63 @@ class PotentialBasedTrainer:
             start = context['start_states'][b]
             goal = context['goal_states'][b]
             
-            # Compute angles
-            start_angle = torch.atan2(start[1], start[0])
-            goal_angle = torch.atan2(goal[1], goal[0])
+            # Check if it's a full loop (start == goal)
+            is_full_loop = torch.norm(start - goal) < 1.0
             
-            # Force going around the track
-            angle_diff = goal_angle - start_angle
-            if torch.abs(angle_diff) < math.pi:
-                # Take the long way around
-                if angle_diff >= 0:
-                    angle_diff = angle_diff - 2 * math.pi
-                else:
-                    angle_diff = angle_diff + 2 * math.pi
-            
-            # Create racing line path
-            for t in range(cfg.trajectory_length):
-                alpha = t / (cfg.trajectory_length - 1)
-                current_angle = start_angle + alpha * angle_diff
+            if is_full_loop:
+                # SINGLE clean counterclockwise loop 
+                start_angle = torch.atan2(start[1], start[0])
                 
-                # Add small variations for realism
-                radius_var = 0.5 * torch.sin(current_angle * 2)
-                radius_x = racing_radius_x + radius_var
-                radius_y = racing_radius_y + radius_var * 0.8
+                # Clean full loop: exactly 360 degrees counterclockwise
+                angle_span = 2.05 * math.pi  # 369 degrees - just over full circle for closure
                 
-                q[b, t, 0] = radius_x * torch.cos(current_angle)
-                q[b, t, 1] = radius_y * torch.sin(current_angle)
-            
-            # Force exact endpoints
-            q[b, 0] = start
-            q[b, -1] = goal
+                print(f"Sample {b+1}: start_angle={start_angle*180/math.pi:.0f}°, spanning {angle_span*180/math.pi:.0f}° counterclockwise")
+                
+                # Create smooth counterclockwise path
+                for t in range(cfg.trajectory_length):
+                    alpha = t / (cfg.trajectory_length - 1)
+                    current_angle = start_angle + alpha * angle_span  # Clean progression
+                    
+                    # Very small variations to avoid perfect circles
+                    radius_var = 0.3 * torch.sin(current_angle * 3)
+                    radius_x = racing_radius_x + radius_var
+                    radius_y = racing_radius_y + radius_var * 0.8
+                    
+                    q[b, t, 0] = radius_x * torch.cos(current_angle)
+                    q[b, t, 1] = radius_y * torch.sin(current_angle)
+                
+                # Force exact endpoints
+                q[b, 0] = start
+                q[b, -1] = start  # Close the loop
+                
+            else:
+                # Partial path (original code for non-loops)
+                start_angle = torch.atan2(start[1], start[0])
+                goal_angle = torch.atan2(goal[1], goal[0])
+                
+                # Always go the shorter way for partial paths
+                angle_diff = goal_angle - start_angle
+                if angle_diff > math.pi:
+                    angle_diff -= 2 * math.pi
+                elif angle_diff < -math.pi:
+                    angle_diff += 2 * math.pi
+                
+                for t in range(cfg.trajectory_length):
+                    alpha = t / (cfg.trajectory_length - 1)
+                    current_angle = start_angle + alpha * angle_diff
+                    
+                    radius_var = 0.5 * torch.sin(current_angle * 2)
+                    radius_x = racing_radius_x + radius_var
+                    radius_y = racing_radius_y + radius_var * 0.8
+                    
+                    q[b, t, 0] = radius_x * torch.cos(current_angle)
+                    q[b, t, 1] = radius_y * torch.sin(current_angle)
+                
+                q[b, 0] = start
+                q[b, -1] = goal
         
         # Add noise for diffusion initialization
-        q += torch.randn_like(q) * 0.5
+        q += torch.randn_like(q) * 0.3
         
         return q
 
@@ -372,18 +401,30 @@ def create_potential_training_data(batch_size=16, device='cuda'):
         starts.append(points[0])
         goals.append(points[-1])
         
-        # Add obstacles on racing line (force avoidance behavior)
+        # Add obstacles within track (25-50% of track width)
         obs_positions = []
         obs_mask = []
         
-        num_obs = 2
+        # Random number of obstacles (1-3)
+        num_obs = np.random.randint(1, 4)  # 1, 2, or 3 obstacles
+        track_width = racing_radius_x - (racing_radius_x * 0.6)  # Approximate track width
+        
         for k in range(3):
             if k < num_obs:
-                # Place obstacles that block the racing line
-                obs_angle = start_angle + (k + 0.3) * angle_span / num_obs
-                obs_x = racing_radius_x * np.cos(obs_angle)
-                obs_y = racing_radius_y * np.sin(obs_angle)
-                obs_size = 2.5  # Large enough to force clear avoidance
+                # Place obstacles along the racing path but within track bounds
+                obs_angle = start_angle + (k + 0.3 + np.random.uniform(-0.2, 0.2)) * angle_span / num_obs
+                
+                # Position on racing line with some variation
+                radius_offset = np.random.uniform(-3.0, 3.0)  # Small offset from racing line
+                obs_radius_x = racing_radius_x + radius_offset
+                obs_radius_y = racing_radius_y + radius_offset * 0.8
+                
+                obs_x = obs_radius_x * np.cos(obs_angle)
+                obs_y = obs_radius_y * np.sin(obs_angle)
+                
+                # Obstacle size: 25-50% of track width
+                obs_size = np.random.uniform(0.25 * track_width, 0.5 * track_width)
+                obs_size = np.clip(obs_size, 2.5, 4.5)  # Reasonable size limits
                 
                 obs_positions.append([obs_x, obs_y, obs_size])
                 obs_mask.append(True)
