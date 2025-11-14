@@ -1,266 +1,440 @@
-#!/usr/bin/env python3
-
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
-import matplotlib.pyplot as plt
-import sys
+from typing import Dict, Optional
+import math
 
-sys.path.append('.')
 from potential_config import cfg
-from potential_based_diffusion import PotentialBasedDiffusionModel, PotentialScheduler, PotentialBasedTrainer, create_potential_training_data
 
-def test_potential_based_racing():
-    """Test the actual Potential Based Diffusion racing implementation."""
+class PotentialBasedDiffusionModel(nn.Module):
+    """
+    Potential Based Diffusion Motion Planning model.
+    Based on the actual paper: learns energy functions that can be optimized via gradients.
+    """
     
-    print("=== Testing Potential Based Diffusion for Racing ===")
-    
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Using device: {device}")
-    
-    # Create potential-based diffusion model
-    model = PotentialBasedDiffusionModel(
-        trajectory_length=cfg.trajectory_length,
-        state_dim=cfg.state_dim,
-        hidden_dim=128,
-        num_layers=4
-    ).to(device)
-    
-    scheduler = PotentialScheduler(num_timesteps=100)
-    trainer = PotentialBasedTrainer(model, scheduler, device)
-    
-    print("✅ Potential Based Diffusion model created")
-    
-    # Create training data
-    trajectories, starts, goals, obstacles, obstacle_mask = create_potential_training_data(batch_size=16, device=device)
-    
-    context = {
-        'start_states': starts,
-        'goal_states': goals,
-        'obstacles': obstacles,
-        'obstacle_mask': obstacle_mask
-    }
-    
-    print(f"✅ Training data created: {trajectories.shape}")
-    print(f"   Obstacles per sample: {obstacle_mask.sum(dim=1)}")
-    
-    # Train the energy function (following paper's Equation 4)
-    optimizer = torch.optim.Adam(model.parameters(), lr=2e-4)
-    
-    print("\n🚀 Training energy function...")
-    
-    for epoch in range(400):
-        optimizer.zero_grad()
-        loss = trainer.train_step(trajectories, context)
-        loss.backward()
+    def __init__(self, trajectory_length=50, state_dim=2, hidden_dim=128, num_layers=4):
+        super().__init__()
         
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
+        self.trajectory_length = trajectory_length
+        self.state_dim = state_dim
+        self.hidden_dim = hidden_dim
         
-        if epoch % 50 == 0:
-            print(f"Epoch {epoch}: Energy Loss = {loss.item():.4f}")
-    
-    print(f"Final training loss: {loss.item():.4f}")
-    
-    # Test potential optimization sampling (core of the paper!)
-    print("\n🏁 Testing potential optimization sampling...")
-    
-    racing_radius_x = 21.875
-    racing_radius_y = 14.0
-    
-    # Test scenarios with proper start/goal pairs
-    test_starts = torch.tensor([
-        [racing_radius_x, 0.0],        # Right side of track
-        [0.0, racing_radius_y]         # Top of track
-    ], dtype=torch.float32, device=device)
-    
-    test_goals = torch.tensor([
-        [-racing_radius_x*0.7, -racing_radius_y*0.7],  # Go 3/4 around track 
-        [-racing_radius_x, 0.0]                        # Go 1/2 around track
-    ], dtype=torch.float32, device=device)
-    
-    test_context = {
-        'start_states': test_starts,
-        'goal_states': test_goals,
-        'obstacles': torch.tensor([
-            # Obstacles directly on racing line to test avoidance
-            [[racing_radius_x*0.5, -racing_radius_y*0.5, 2.5], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], 
-            [[racing_radius_x*0.7, racing_radius_y*0.7, 2.5], [-racing_radius_x*0.5, racing_radius_y*0.3, 2.5], [0.0, 0.0, 0.0]]
-        ], dtype=torch.float32, device=device),
-        'obstacle_mask': torch.tensor([
-            [True, False, False],
-            [True, True, False]
-        ], device=device)
-    }
-    
-    # Sample using potential optimization (Equation 5 from paper)
-    samples = trainer.sample_with_potential_optimization(2, test_context, num_steps=50)
-    
-    # Post-process to smooth trajectories (reduce jitter)
-    for i in range(2):
-        traj = samples[i].detach()
+        # Time embedding
+        self.time_embed = nn.Sequential(
+            nn.Linear(1, hidden_dim//4),
+            nn.SiLU(),
+            nn.Linear(hidden_dim//4, hidden_dim),
+        )
         
-        # Apply smoothing filter (like training data)
-        for _ in range(3):
-            traj[1:-1] = 0.25 * traj[:-2] + 0.5 * traj[1:-1] + 0.25 * traj[2:]
+        # Input projection for trajectories
+        self.input_proj = nn.Linear(state_dim, hidden_dim)
         
-        # Ensure start/goal constraints are preserved
-        traj[0] = test_starts[i]
-        traj[-1] = test_goals[i]
+        # Position embedding
+        self.pos_embed = nn.Parameter(torch.randn(trajectory_length, hidden_dim) * 0.02)
         
-        samples[i] = traj
+        # Context embeddings
+        self.start_embed = nn.Linear(state_dim, hidden_dim)
+        self.goal_embed = nn.Linear(state_dim, hidden_dim)
+        
+        # Simple MLP layers instead of transformer (avoids attention gradient issues)
+        self.layers = nn.ModuleList([
+            nn.Sequential(
+                nn.LayerNorm(hidden_dim),
+                nn.Linear(hidden_dim, hidden_dim * 2),
+                nn.SiLU(),
+                nn.Linear(hidden_dim * 2, hidden_dim),
+                nn.Dropout(0.1)
+            )
+            for _ in range(num_layers)
+        ])
+        
+        # Energy output (following paper's L2 parameterization)
+        self.energy_head = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 1)  # Single energy value
+        )
+        
+    def forward(self, trajectories, timesteps, context=None):
+        """
+        Forward pass to compute energy E(q_{1:T}, s, q_st, q_e, C)
+        Returns energy gradients for denoising (as in Equation 4 of paper).
+        """
+        B, T, D = trajectories.shape
+        
+        # Time embedding
+        t_emb = self.time_embed(timesteps.float().unsqueeze(-1))
+        
+        # Trajectory embedding
+        h = self.input_proj(trajectories)
+        h = h + self.pos_embed[:T].unsqueeze(0)
+        h = h + t_emb.unsqueeze(1)
+        
+        # Add context
+        if context is not None:
+            if 'start_states' in context:
+                start_feat = self.start_embed(context['start_states'])
+                h[:, 0] = h[:, 0] + start_feat  # Add to first position
+                
+            if 'goal_states' in context:
+                goal_feat = self.goal_embed(context['goal_states'])
+                h[:, -1] = h[:, -1] + goal_feat  # Add to last position
+        
+        # Apply MLP layers with residual connections
+        for layer in self.layers:
+            h = h + layer(h)  # Residual connection
+        
+        # Compute energy for each point and sum (trajectory-level energy)
+        energies = self.energy_head(h)  # [B, T, 1]
+        total_energy = energies.sum(dim=1).squeeze(-1)  # [B] - sum over trajectory
+        
+        # Return energy (will compute gradients externally for optimization)
+        return total_energy
+
+class PotentialScheduler:
+    """Simple diffusion scheduler for potential-based optimization."""
     
-    print(f"✅ Potential optimization complete! Shape: {samples.shape}")
+    def __init__(self, num_timesteps=100, beta_start=0.0001, beta_end=0.02):
+        self.num_timesteps = num_timesteps
+        
+        self.betas = torch.linspace(beta_start, beta_end, num_timesteps)
+        self.alphas = 1.0 - self.betas
+        self.alphas_cumprod = torch.cumprod(self.alphas, dim=0)
+        
+    def add_noise(self, x0, noise, timesteps):
+        sqrt_alphas_cumprod = torch.sqrt(self.alphas_cumprod[timesteps])
+        sqrt_one_minus_alphas_cumprod = torch.sqrt(1.0 - self.alphas_cumprod[timesteps])
+        
+        return (sqrt_alphas_cumprod.view(-1, 1, 1) * x0 + 
+                sqrt_one_minus_alphas_cumprod.view(-1, 1, 1) * noise)
+
+class PotentialBasedTrainer:
+    """
+    Trainer implementing the actual Potential Based Diffusion approach.
+    Key: trains energy function, then optimizes via energy gradients.
+    """
     
-    # Analyze results
-    for i in range(2):
-        traj = samples[i].cpu().numpy()
+    def __init__(self, model, scheduler, device):
+        self.model = model
+        self.scheduler = scheduler
+        self.device = device
         
-        # Check if trajectory goes around track (not straight line)
-        distances = [np.linalg.norm(point) for point in traj]
-        is_circular = np.std(distances) < 5.0  # Should be roughly constant distance from center
+        # Move scheduler to device
+        for attr in ['betas', 'alphas', 'alphas_cumprod']:
+            setattr(self.scheduler, attr, getattr(self.scheduler, attr).to(device))
+    
+    def train_step(self, clean_trajectories, context=None):
+        """
+        Training step following paper's Equation 4.
+        Train energy function to have gradients that denoise trajectories.
+        """
+        batch_size = clean_trajectories.shape[0]
         
-        # Check smoothness
-        vel = traj[1:] - traj[:-1]
-        acc = vel[1:] - vel[:-1]
-        curvature = np.mean(np.linalg.norm(acc, axis=1))
+        # Sample timesteps and noise
+        timesteps = torch.randint(0, self.scheduler.num_timesteps, (batch_size,), device=self.device)
+        noise = torch.randn_like(clean_trajectories)
         
-        # Check obstacle avoidance
-        obstacles_pos = test_context['obstacles'][i].cpu().numpy()
-        mask = test_context['obstacle_mask'][i].cpu().numpy()
+        # Add noise to clean trajectories
+        noisy_trajectories = self.scheduler.add_noise(clean_trajectories, noise, timesteps)
         
-        min_obs_dist = float('inf')
-        for j, (obs, valid) in enumerate(zip(obstacles_pos, mask)):
-            if valid and obs[2] > 0:
-                obs_dists = [np.linalg.norm(point - obs[:2]) for point in traj]
-                min_obs_dist = min(min_obs_dist, min(obs_dists))
+        # Enable gradients for energy computation
+        noisy_trajectories.requires_grad_(True)
         
-        # Check track bounds
+        # Compute energy
+        energy = self.model(noisy_trajectories, timesteps, context)
+        
+        # Compute energy gradients (this should equal the noise)
+        energy_grad = torch.autograd.grad(
+            outputs=energy.sum(),
+            inputs=noisy_trajectories,
+            create_graph=True,
+            retain_graph=True
+        )[0]
+        
+        # Loss: energy gradients should equal noise (Equation 4 in paper)
+        loss = F.mse_loss(energy_grad, noise)
+        
+        return loss
+    
+    def sample_with_potential_optimization(self, batch_size, context, num_steps=100):
+        """
+        Sample using potential optimization as in Equation 5 of paper:
+        q^{s-1}_{1:T} = q^s_{1:T} - γε + ξ, where ε = ∇E_θ(q_{1:T}, s, q_st, q_e, C)
+        """
+        shape = (batch_size, cfg.trajectory_length, cfg.state_dim)
+        
+        # Initialize from Gaussian noise
+        q = torch.randn(shape, device=self.device)
+        
+        # Better initialization with racing line if we have start/goal
+        if context and 'start_states' in context and 'goal_states' in context:
+            q = self._initialize_racing_paths(batch_size, context)
+        
+        # Diffusion timesteps (from S to 0)
+        timesteps = torch.linspace(self.scheduler.num_timesteps - 1, 0, 
+                                 num_steps, dtype=torch.long, device=self.device)
+        
+        # Potential optimization loop (core of the paper!)
+        for i, s in enumerate(timesteps):
+            # Gradient descent step as in Equation 5
+            q.requires_grad_(True)
+            
+            # Compute model energy
+            model_energy = self.model(q, s.expand(batch_size), context)
+            
+            # Add obstacle avoidance energy (key for proper avoidance!)
+            obstacle_energy = self._compute_obstacle_energy(q, context)
+            
+            # Add track boundary energy
+            track_energy = self._compute_track_energy(q)
+            
+            # Add smoothness energy
+            smoothness_energy = self._compute_smoothness_energy(q)
+            
+            # Total energy
+            total_energy = (model_energy + 
+                          obstacle_energy * 10.0 +  # Strong obstacle avoidance
+                          track_energy * 2.0 + 
+                          smoothness_energy * 1.0)
+            
+            # Compute energy gradient ε = ∇E_θ(q_{1:T}, s, q_st, q_e, C)
+            energy_grad = torch.autograd.grad(
+                outputs=total_energy.sum(),
+                inputs=q,
+                retain_graph=False
+            )[0]
+            
+            # Update step: q^{s-1} = q^s - γε + ξ
+            with torch.no_grad():
+                gamma = 0.02  # Larger step size for better convergence
+                sigma_s = 0.005  # Less noise for smoother paths
+                
+                xi = torch.randn_like(q) * sigma_s  # Gaussian noise
+                q = q - gamma * energy_grad + xi
+                
+                # Hard constraints (critical for racing!)
+                if context:
+                    if 'start_states' in context:
+                        q[:, 0] = context['start_states']
+                    if 'goal_states' in context:
+                        q[:, -1] = context['goal_states']
+        
+        return q
+    
+    def _compute_obstacle_energy(self, q, context):
+        """Compute obstacle avoidance energy."""
+        if not context or 'obstacles' not in context:
+            return torch.zeros(q.shape[0], device=self.device)
+        
+        obstacles = context['obstacles']
+        mask = context['obstacle_mask']
+        
+        energy = torch.zeros(q.shape[0], device=self.device)
+        
+        for b in range(q.shape[0]):
+            for obs_idx in range(obstacles.shape[1]):
+                if mask[b, obs_idx]:
+                    obs_pos = obstacles[b, obs_idx, :2]
+                    obs_radius = obstacles[b, obs_idx, 2]
+                    
+                    # Distance from trajectory to obstacle
+                    diff = q[b] - obs_pos.unsqueeze(0)  # [T, 2]
+                    dist = torch.norm(diff, dim=-1)  # [T]
+                    
+                    # Exponential repulsion (very strong close to obstacle)
+                    safety_margin = 4.0  # Clear boundary
+                    repulsion = torch.exp(-(dist - obs_radius) / safety_margin)
+                    energy[b] += repulsion.sum()
+        
+        return energy
+    
+    def _compute_track_energy(self, q):
+        """Compute track boundary energy."""
         track_outer_x = cfg.track_scale_x
         track_outer_y = cfg.track_scale_y
         track_inner_x = cfg.track_scale_x * cfg.wall_inner_ratio
         track_inner_y = cfg.track_scale_y * cfg.wall_inner_ratio
         
-        outside_track = any(
-            (point[0]/track_outer_x)**2 + (point[1]/track_outer_y)**2 > 1.0 or
-            (point[0]/track_inner_x)**2 + (point[1]/track_inner_y)**2 < 1.0
-            for point in traj
-        )
+        energy = torch.zeros(q.shape[0], device=self.device)
         
-        print(f"\nSample {i+1} Analysis:")
-        print(f"  ✅ Circular motion: {is_circular} (distance std: {np.std(distances):.2f})")
-        print(f"  ✅ Curvature: {curvature:.3f} (lower = smoother)")
-        print(f"  ✅ Min obstacle distance: {min_obs_dist:.3f} (should be > 2.5)")
-        print(f"  ✅ Stays in track: {not outside_track}")
+        for b in range(q.shape[0]):
+            x, y = q[b, :, 0], q[b, :, 1]
+            
+            # Outer boundary violation
+            outer_dist = (x / track_outer_x)**2 + (y / track_outer_y)**2
+            outer_penalty = torch.clamp(outer_dist - 0.95, min=0.0)**2
+            
+            # Inner boundary violation  
+            inner_dist = (x / track_inner_x)**2 + (y / track_inner_y)**2
+            inner_penalty = torch.clamp(1.05 - inner_dist, min=0.0)**2
+            
+            energy[b] = (outer_penalty + inner_penalty).sum()
+        
+        return energy
     
-    # Visualize results
-    fig, axes = plt.subplots(1, 2, figsize=(16, 8))
+    def _compute_smoothness_energy(self, q):
+        """Compute smoothness energy (reduce jitter)."""
+        if q.shape[1] < 3:
+            return torch.zeros(q.shape[0], device=q.device)
+        
+        # Penalize large accelerations (second derivative)
+        vel = q[:, 1:] - q[:, :-1]
+        acc = vel[:, 1:] - vel[:, :-1]
+        
+        # L2 norm of acceleration
+        acc_magnitude = torch.norm(acc, dim=-1)
+        smoothness_energy = (acc_magnitude**2).sum(dim=1)
+        
+        return smoothness_energy
     
-    track_outer_x = cfg.track_scale_x
-    track_outer_y = cfg.track_scale_y
-    track_inner_x = cfg.track_scale_x * cfg.wall_inner_ratio
-    track_inner_y = cfg.track_scale_y * cfg.wall_inner_ratio
-    
-    for i in range(2):
-        ax = axes[i]
+    def _initialize_racing_paths(self, batch_size, context):
+        """Initialize with racing line approximation for FULL LOOPS."""
+        shape = (batch_size, cfg.trajectory_length, cfg.state_dim)
+        q = torch.zeros(shape, device=self.device)
         
-        # Track boundaries
-        theta = np.linspace(0, 2*np.pi, 200)
+        racing_radius_x = 21.875
+        racing_radius_y = 14.0
         
-        outer_x = track_outer_x * np.cos(theta)
-        outer_y = track_outer_y * np.sin(theta)
-        ax.plot(outer_x, outer_y, 'k-', linewidth=4, label='Outer Wall')
-        
-        inner_x = track_inner_x * np.cos(theta)
-        inner_y = track_inner_y * np.sin(theta)
-        ax.plot(inner_x, inner_y, 'k-', linewidth=4, label='Inner Wall')
-        
-        # Racing line
-        racing_x = racing_radius_x * np.cos(theta)
-        racing_y = racing_radius_y * np.sin(theta)
-        ax.plot(racing_x, racing_y, 'b--', linewidth=3, alpha=0.7, label='Racing Line')
-        
-        # Potential-based trajectory (should be SMOOTH and avoid obstacles!)
-        traj = samples[i].cpu().numpy()
-        ax.plot(traj[:, 0], traj[:, 1], 'r-', linewidth=5, 
-                label='Potential Diffusion', alpha=0.9, zorder=5)
-        
-        # Show trajectory direction with arrows
-        for j in range(0, len(traj)-10, 15):
-            dx = traj[j+5, 0] - traj[j, 0]
-            dy = traj[j+5, 1] - traj[j, 1]
-            ax.arrow(traj[j, 0], traj[j, 1], dx*0.6, dy*0.6, 
-                    head_width=1.5, head_length=1.2, fc='red', ec='red', alpha=0.8)
-        
-        # Start and goal
-        start = test_starts[i].cpu().numpy()
-        goal = test_goals[i].cpu().numpy()
-        ax.plot(start[0], start[1], 'go', markersize=15, label='Start', zorder=10)
-        ax.plot(goal[0], goal[1], 'ro', markersize=15, label='Goal', zorder=10)
-        
-        # Obstacles with clear boundaries
-        obstacles_pos = test_context['obstacles'][i].cpu().numpy()
-        mask = test_context['obstacle_mask'][i].cpu().numpy()
-        
-        for j, (obs, valid) in enumerate(zip(obstacles_pos, mask)):
-            if valid and obs[2] > 0:
-                # Draw obstacle core
-                circle = plt.Circle((obs[0], obs[1]), obs[2], 
-                                  color='red', alpha=0.8, zorder=8, label='Obstacle' if j == 0 else "")
-                ax.add_patch(circle)
+        for b in range(batch_size):
+            start = context['start_states'][b]
+            goal = context['goal_states'][b]
+            
+            # Check if it's a full loop (start == goal)
+            is_full_loop = torch.norm(start - goal) < 1.0
+            
+            if is_full_loop:
+                # Full loop: go 360+ degrees around track
+                start_angle = torch.atan2(start[1], start[0])
+                angle_span = 2.2 * math.pi  # 396 degrees - slightly more than full circle
                 
-                # Draw avoidance boundary
-                safety_circle = plt.Circle((obs[0], obs[1]), obs[2] + 4.0, 
-                                         color='orange', alpha=0.3, linestyle='--',
-                                         fill=False, linewidth=2, zorder=7, 
-                                         label='Avoidance Zone' if j == 0 else "")
-                ax.add_patch(safety_circle)
+                for t in range(cfg.trajectory_length):
+                    alpha = t / (cfg.trajectory_length - 1)
+                    current_angle = start_angle + alpha * angle_span
+                    
+                    # Small variations for realism
+                    radius_var = 0.5 * torch.sin(current_angle * 2)
+                    radius_x = racing_radius_x + radius_var
+                    radius_y = racing_radius_y + radius_var * 0.8
+                    
+                    q[b, t, 0] = radius_x * torch.cos(current_angle)
+                    q[b, t, 1] = radius_y * torch.sin(current_angle)
                 
-                # Mark center
-                ax.plot(obs[0], obs[1], 'kx', markersize=8, markeredgewidth=2, zorder=9)
+                # Force exact loop closure
+                q[b, 0] = start
+                q[b, -1] = start  # Same as start for full loop
+                
+            else:
+                # Partial path (original code)
+                start_angle = torch.atan2(start[1], start[0])
+                goal_angle = torch.atan2(goal[1], goal[0])
+                
+                angle_diff = goal_angle - start_angle
+                if torch.abs(angle_diff) < math.pi:
+                    if angle_diff >= 0:
+                        angle_diff = angle_diff - 2 * math.pi
+                    else:
+                        angle_diff = angle_diff + 2 * math.pi
+                
+                for t in range(cfg.trajectory_length):
+                    alpha = t / (cfg.trajectory_length - 1)
+                    current_angle = start_angle + alpha * angle_diff
+                    
+                    radius_var = 0.5 * torch.sin(current_angle * 2)
+                    radius_x = racing_radius_x + radius_var
+                    radius_y = racing_radius_y + radius_var * 0.8
+                    
+                    q[b, t, 0] = radius_x * torch.cos(current_angle)
+                    q[b, t, 1] = radius_y * torch.sin(current_angle)
+                
+                q[b, 0] = start
+                q[b, -1] = goal
         
-        # Better axis limits and scaling
-        ax.set_xlim(-28, 28)
-        ax.set_ylim(-18, 18)
-        ax.set_aspect('equal')
-        ax.grid(True, alpha=0.3)
-        ax.legend()
-        ax.set_title(f'Potential Based Diffusion - Sample {i+1}\n(Energy-Guided Optimization)')
+        # Add noise for diffusion initialization
+        q += torch.randn_like(q) * 0.3
         
-        # Add metrics text
-        traj = samples[i].cpu().numpy()
-        vel = traj[1:] - traj[:-1]
-        acc = vel[1:] - vel[:-1]
-        curvature = np.mean(np.linalg.norm(acc, axis=1))
-        
-        obstacles_pos = test_context['obstacles'][i].cpu().numpy()
-        mask = test_context['obstacle_mask'][i].cpu().numpy()
-        min_obs_dist = float('inf')
-        for j, (obs, valid) in enumerate(zip(obstacles_pos, mask)):
-            if valid and obs[2] > 0:
-                obs_dists = [np.linalg.norm(point - obs[:2]) for point in traj]
-                min_obs_dist = min(min_obs_dist, min(obs_dists))
-        
-        textstr = f'Curvature: {curvature:.3f}\nMin Obs Dist: {min_obs_dist:.2f}m'
-        props = dict(boxstyle='round', facecolor='lightblue', alpha=0.7)
-        ax.text(0.02, 0.98, textstr, transform=ax.transAxes, fontsize=10,
-                verticalalignment='top', bbox=props)
-    
-    plt.tight_layout()
-    plt.savefig('./potential_based_racing_results.png', dpi=200, bbox_inches='tight')
-    print("✅ Plot saved as potential_based_racing_results.png")
-    plt.show()
-    
-    return True
+        return q
 
-if __name__ == "__main__":
-    success = test_potential_based_racing()
-    if success:
-        print("\n🎉 POTENTIAL BASED DIFFUSION TEST COMPLETED!")
-        print("This implementation follows the actual paper approach:")
-        print("  ✅ Energy function training (Equation 4)")
-        print("  ✅ Potential optimization sampling (Equation 5)")
-        print("  ✅ Smooth racing trajectories")
-        print("  ✅ Obstacle avoidance via energy gradients")
-        print("  ✅ Track boundary compliance")
-    else:
-        print("\n💥 Potential based diffusion test failed.")
+def create_potential_training_data(batch_size=16, device='cuda'):
+    """Create training data for potential-based diffusion."""
+    trajectories = []
+    starts = []
+    goals = []
+    obstacles_list = []
+    obstacle_masks = []
+    
+    racing_radius_x = 21.875
+    racing_radius_y = 14.0
+    
+    for i in range(batch_size):
+        start_angle = np.random.uniform(0, 2*np.pi)
+        angle_span = np.random.uniform(1.8*np.pi, 2.8*np.pi)  # 324-504 degrees
+        
+        # Create trajectory points
+        angles = np.linspace(start_angle, start_angle + angle_span, cfg.trajectory_length)
+        points = []
+        
+        for angle in angles:
+            # Racing line with small realistic variations
+            radius_var = 0.7 * np.sin(angle * 2.5) + 0.3 * np.cos(angle * 4)
+            radius_x = racing_radius_x + radius_var
+            radius_y = racing_radius_y + radius_var * 0.8
+            
+            point = [radius_x * np.cos(angle), radius_y * np.sin(angle)]
+            points.append(point)
+        
+        # Apply smoothing (key for potential-based approach!)
+        points = np.array(points)
+        for _ in range(3):  # Multiple smoothing passes
+            points[1:-1] = 0.25 * points[:-2] + 0.5 * points[1:-1] + 0.25 * points[2:]
+        
+        trajectories.append(points)
+        starts.append(points[0])
+        goals.append(points[-1])
+        
+        # Add obstacles within track (25-50% of track width)
+        obs_positions = []
+        obs_mask = []
+        
+        # Random number of obstacles (1-3)
+        num_obs = np.random.randint(1, 4)  # 1, 2, or 3 obstacles
+        track_width = racing_radius_x - (racing_radius_x * 0.6)  # Approximate track width
+        
+        for k in range(3):
+            if k < num_obs:
+                # Place obstacles along the racing path but within track bounds
+                obs_angle = start_angle + (k + 0.3 + np.random.uniform(-0.2, 0.2)) * angle_span / num_obs
+                
+                # Position on racing line with some variation
+                radius_offset = np.random.uniform(-3.0, 3.0)  # Small offset from racing line
+                obs_radius_x = racing_radius_x + radius_offset
+                obs_radius_y = racing_radius_y + radius_offset * 0.8
+                
+                obs_x = obs_radius_x * np.cos(obs_angle)
+                obs_y = obs_radius_y * np.sin(obs_angle)
+                
+                # Obstacle size: 25-50% of track width
+                obs_size = np.random.uniform(0.25 * track_width, 0.5 * track_width)
+                obs_size = np.clip(obs_size, 2.5, 4.5)  # Reasonable size limits
+                
+                obs_positions.append([obs_x, obs_y, obs_size])
+                obs_mask.append(True)
+            else:
+                obs_positions.append([0.0, 0.0, 0.0])
+                obs_mask.append(False)
+        
+        obstacles_list.append(obs_positions)
+        obstacle_masks.append(obs_mask)
+    
+    # Convert to tensors
+    trajectories = np.array(trajectories)
+    starts = np.array(starts)
+    goals = np.array(goals)
+    obstacles_list = np.array(obstacles_list)
+    obstacle_masks = np.array(obstacle_masks)
+    
+    return (torch.tensor(trajectories, dtype=torch.float32, device=device),
+            torch.tensor(starts, dtype=torch.float32, device=device),
+            torch.tensor(goals, dtype=torch.float32, device=device),
+            torch.tensor(obstacles_list, dtype=torch.float32, device=device),
+            torch.tensor(obstacle_masks, dtype=torch.bool, device=device))
