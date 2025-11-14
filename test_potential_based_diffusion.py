@@ -91,15 +91,15 @@ def test_potential_based_racing_fixed():
         [0.0, racing_radius_y]         # Return to TOP
     ], dtype=torch.float32, device=device)
     
-    # CORRECTLY ASSIGNED obstacles
+    # FIXED obstacles - all properly within track bounds
     test_obstacles = torch.tensor([
-        # Trajectory 0 (starts RIGHT): obstacles in its counterclockwise path
-        [[racing_radius_x*0.3, racing_radius_y*0.85, obs_small],   # Top area
-         [-racing_radius_x*0.75, racing_radius_y*0.45, obs_large], # Left area
+        # Trajectory 0 (starts RIGHT): obstacles within track bounds
+        [[racing_radius_x*0.6, racing_radius_y*0.75, obs_small],   # Near outer wall (top area)
+         [-racing_radius_x*0.85, racing_radius_y*0.4, obs_large],  # Near inner wall (left area) 
          [0.0, 0.0, 0.0]],
-        # Trajectory 1 (starts TOP): obstacles in its counterclockwise path  
-        [[-racing_radius_x*0.85, racing_radius_y*0.25, obs_large], # Left area
-         [racing_radius_x*0.45, -racing_radius_y*0.75, obs_small], # Bottom area
+        # Trajectory 1 (starts TOP): obstacles within track bounds
+        [[-racing_radius_x*0.75, racing_radius_y*0.5, obs_large],  # Near outer wall (left area)
+         [racing_radius_x*0.8, -racing_radius_y*0.6, obs_small],   # Near inner wall (bottom area)
          [0.0, 0.0, 0.0]]
     ], dtype=torch.float32, device=device)
     
@@ -116,7 +116,7 @@ def test_potential_based_racing_fixed():
     }
     
     # Print assignments for verification
-    print(f"\n🔍 CORRECT Assignments:")
+    print(f"\n🔍 CORRECT Assignments with WALL VARIATION:")
     for traj_idx in range(2):
         start = test_starts[traj_idx].cpu().numpy()
         print(f"Trajectory {traj_idx}: Start=({start[0]:.1f}, {start[1]:.1f})")
@@ -127,7 +127,26 @@ def test_potential_based_racing_fixed():
         for obs_idx, (obs, is_valid) in enumerate(zip(traj_obstacles, traj_mask)):
             if is_valid and obs[2] > 0:
                 size_pct = (obs[2] / track_width) * 100
+                
+                # Check if obstacle center is within track bounds
+                dist_from_center = np.sqrt(obs[0]**2 + obs[1]**2)
+                racing_line_dist = np.sqrt(racing_radius_x**2 + racing_radius_y**2)
+                
+                # Check against actual track boundaries
+                outer_bound = min(track_outer_x, track_outer_y) * 0.9  # Conservative outer bound
+                inner_bound = max(track_inner_x, track_inner_y) * 1.1  # Conservative inner bound
+                
+                within_track = (inner_bound < dist_from_center < outer_bound)
+                
+                if dist_from_center < racing_line_dist:
+                    wall_type = "INNER wall"
+                else:
+                    wall_type = "OUTER wall"
+                
+                status = "✅" if within_track else "❌ OUTSIDE TRACK"
                 print(f"  Obstacle {obs_idx}: ({obs[0]:.1f}, {obs[1]:.1f}), {obs[2]:.2f}m ({size_pct:.0f}% width)")
+                print(f"    Distance from center: {dist_from_center:.1f}m (bounds: {inner_bound:.1f} - {outer_bound:.1f}m)")
+                print(f"    Near {wall_type} {status}")
     
     # Generate trajectories
     print(f"\n🏁 Generating trajectories...")
@@ -197,15 +216,30 @@ def test_potential_based_racing_fixed():
         
         for obs_idx, (obs, is_valid) in enumerate(zip(traj_obstacles, traj_mask)):
             if is_valid and obs[2] > 0:
-                # Check if obstacle is properly positioned within track
-                dist_from_center = np.sqrt(obs[0]**2 + obs[1]**2) 
-                within_track = (track_inner_x < dist_from_center < track_outer_x)
+                # Check if obstacle center is within track bounds
+                dist_from_center = np.sqrt(obs[0]**2 + obs[1]**2)
+                
+                # Proper track boundary validation
+                outer_bound = min(track_outer_x, track_outer_y) * 0.9  # Conservative
+                inner_bound = max(track_inner_x, track_inner_y) * 1.1  # Conservative
+                
+                within_track = (inner_bound < dist_from_center < outer_bound)
                 
                 color = 'red' if within_track else 'orange'
+                
+                # Draw main obstacle
                 circle = plt.Circle((obs[0], obs[1]), obs[2], 
                                   color=color, alpha=0.7, zorder=8,
                                   label='Obstacle' if obs_idx == 0 else "")
                 ax.add_patch(circle)
+                
+                # Draw effective avoidance radius (safety_margin = 2.5)
+                effective_radius = obs[2] + 2.5  # obstacle radius + safety margin
+                avoidance_circle = plt.Circle((obs[0], obs[1]), effective_radius, 
+                                            color=color, alpha=0.2, fill=False,
+                                            linestyle='--', linewidth=1, zorder=7,
+                                            label='Avoidance Zone' if obs_idx == 0 else "")
+                ax.add_patch(avoidance_circle)
                 
                 # Center mark
                 ax.plot(obs[0], obs[1], 'kx', markersize=6, markeredgewidth=2, zorder=9)

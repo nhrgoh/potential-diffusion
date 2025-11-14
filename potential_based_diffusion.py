@@ -192,9 +192,9 @@ class PotentialBasedTrainer:
             # Add smoothness energy
             smoothness_energy = self._compute_smoothness_energy(q)
             
-            # Total energy with stronger obstacle avoidance
+            # Total energy with REDUCED obstacle avoidance
             total_energy = (model_energy + 
-                          obstacle_energy * 15.0 +  # Stronger obstacle avoidance
+                          obstacle_energy * 8.0 +   # Reduced from 15.0 to 8.0
                           track_energy * 2.0 + 
                           smoothness_energy * 1.0)
             
@@ -243,8 +243,8 @@ class PotentialBasedTrainer:
                     diff = q[b] - obs_pos.unsqueeze(0)  # [T, 2]
                     dist = torch.norm(diff, dim=-1)  # [T]
                     
-                    # Strong exponential repulsion when close
-                    safety_margin = 3.5  
+                    # Strong exponential repulsion when close - REDUCED safety margin
+                    safety_margin = 2.5  # Reduced from 3.5 to make closer passes
                     repulsion = torch.exp(-(dist - obs_radius) / safety_margin)
                     obs_energy = repulsion.sum()
                     batch_energy += obs_energy
