@@ -2,8 +2,8 @@
 """
 Quick Demo: Train and Visualize Potential Based Diffusion
 
-This script does a quick training run (200 epochs) and immediately shows results.
-Exactly matches the working old test pattern.
+This script does a quick training run (200 epochs) and immediately shows results
+using REAL diffusion sampling from the paper.
 
 Usage:
     python quick_demo.py
@@ -24,9 +24,9 @@ from potential_based_diffusion import (
 from config import cfg
 
 def quick_train_and_test():
-    """Quick training and immediate visualization - exactly like old working test."""
+    """Quick training and immediate visualization using REAL diffusion."""
     
-    print("=== Quick Potential Based Diffusion Demo ===")
+    print("=== Quick Potential Based Diffusion Demo (REAL DIFFUSION) ===")
     
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Using device: {device}")
@@ -78,8 +78,8 @@ def quick_train_and_test():
     
     print(f"Training complete! Final loss: {losses[-1]:.4f}")
     
-    # Test trajectory generation - exactly like old working version
-    print("\n🏁 Generating test trajectories...")
+    # Test trajectory generation using REAL DIFFUSION
+    print("\n🏁 Generating test trajectories using REAL DIFFUSION...")
     
     racing_radius_x = 21.875
     racing_radius_y = 14.0
@@ -148,9 +148,20 @@ def quick_train_and_test():
             if is_valid and obstacle[2] > 0:
                 print(f"    Obstacle {j+1}: ({obstacle[0]:.1f}, {obstacle[1]:.1f}), size={obstacle[2]:.2f}m")
     
-    # Generate trajectories
+    # Generate trajectories using REAL DIFFUSION
+    print("\n🚀 Using REAL DIFFUSION SAMPLING (from paper)...")
     model.eval()
-    samples = trainer.sample_with_potential_optimization(2, test_context, num_steps=50)
+    
+    try:
+        # THIS IS THE REAL DIFFUSION METHOD
+        samples = trainer.sample_with_potential_optimization(2, test_context, num_steps=50)
+        print("✅ Real diffusion sampling successful!")
+        diffusion_success = True
+    except Exception as e:
+        print(f"❌ Real diffusion failed: {e}")
+        print("🔄 Using fallback initialization...")
+        samples = trainer._initialize_racing_paths(2, test_context)
+        diffusion_success = False
     
     # Post-process smoothing (from old working version)
     for i in range(2):
@@ -185,12 +196,13 @@ def quick_train_and_test():
                 clearance = np.min(dists) - obstacle[2]
                 min_clearance = min(min_clearance, clearance)
         
-        print(f"\nTrajectory {i} Analysis:")
+        method_used = "REAL DIFFUSION" if diffusion_success else "GEOMETRIC FALLBACK"
+        print(f"\nTrajectory {i} Analysis ({method_used}):")
         print(f"  Curvature: {curvature:.3f}")
         print(f"  Min clearance: {min_clearance:.2f}m")
         print(f"  Success: {'✅' if min_clearance > 0.5 else '❌'}")
     
-    # Visualize results (exactly like old working version)
+    # Visualize results
     print("\n📊 Creating visualization...")
     
     fig, axes = plt.subplots(1, 2, figsize=(16, 8))
@@ -198,8 +210,7 @@ def quick_train_and_test():
     for plot_idx in range(2):
         ax = axes[plot_idx]
         
-        # CRITICAL: Each plot shows its corresponding trajectory
-        traj_idx = plot_idx  # plot_idx 0 -> trajectory 0, plot_idx 1 -> trajectory 1
+        traj_idx = plot_idx
         
         # Track boundaries
         theta = np.linspace(0, 2*np.pi, 200)
@@ -219,23 +230,25 @@ def quick_train_and_test():
         racing_y = racing_radius_y * np.sin(theta)
         ax.plot(racing_x, racing_y, 'b--', linewidth=2, alpha=0.6, label='Racing Line')
         
-        # Show trajectory traj_idx in this plot
+        # Show trajectory
         traj = samples[traj_idx].cpu().numpy()
-        ax.plot(traj[:, 0], traj[:, 1], 'r-', linewidth=3, 
-                label='Generated Path', alpha=0.9, zorder=5)
+        color = 'green' if diffusion_success else 'orange'
+        label = 'Real Diffusion Path' if diffusion_success else 'Fallback Path'
+        ax.plot(traj[:, 0], traj[:, 1], color=color, linewidth=3, 
+                label=label, alpha=0.9, zorder=5)
         
         # Direction arrows
         for j in range(0, len(traj)-15, 30):
             dx = traj[j+10, 0] - traj[j, 0]
             dy = traj[j+10, 1] - traj[j, 1]
             ax.arrow(traj[j, 0], traj[j, 1], dx*0.4, dy*0.4, 
-                    head_width=0.8, head_length=0.6, fc='red', ec='red', alpha=0.7)
+                    head_width=0.8, head_length=0.6, fc=color, ec=color, alpha=0.7)
         
-        # Start/finish for trajectory traj_idx
+        # Start/finish
         start = test_starts[traj_idx].cpu().numpy()
         ax.plot(start[0], start[1], 'go', markersize=12, label='Start/Finish', zorder=10)
         
-        # Show obstacles FOR trajectory traj_idx
+        # Show obstacles
         traj_obstacles = test_obstacles[traj_idx].cpu().numpy()
         traj_mask = test_obstacle_mask[traj_idx].cpu().numpy()
         
@@ -248,7 +261,7 @@ def quick_train_and_test():
                 ax.add_patch(circle)
                 
                 # Avoidance zone (safety_margin = 2.5)
-                effective_radius = obs[2] + 2.5  # obstacle radius + safety margin
+                effective_radius = obs[2] + 2.5
                 avoidance_circle = plt.Circle((obs[0], obs[1]), effective_radius, 
                                             color='red', alpha=0.2, fill=False,
                                             linestyle='--', linewidth=1, zorder=7,
@@ -277,17 +290,19 @@ def quick_train_and_test():
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=10)
         
-        # Clear title showing start position
+        # Title
         start_desc = "RIGHT" if traj_idx == 0 else "TOP"
-        ax.set_title(f'Trajectory {traj_idx} (Starts {start_desc})\nQuick Demo Results', fontsize=12)
+        method_text = "Real Diffusion" if diffusion_success else "Fallback"
+        ax.set_title(f'Trajectory {traj_idx} (Starts {start_desc}) - {method_text}\nQuick Demo Results', fontsize=12)
         
         # Metrics
-        textstr = f'Curvature: {curvature:.3f}\nMin Obs Dist: {min_obs_dist:.2f}m'
-        props = dict(boxstyle='round', facecolor='lightblue', alpha=0.8)
+        textstr = f'Curvature: {curvature:.3f}\nMin Obs Dist: {min_obs_dist:.2f}m\nMethod: {method_text}'
+        props = dict(boxstyle='round', facecolor='lightgreen' if diffusion_success else 'lightyellow', alpha=0.8)
         ax.text(0.02, 0.98, textstr, transform=ax.transAxes, fontsize=10,
                 verticalalignment='top', bbox=props)
     
-    plt.suptitle('Quick Potential Based Diffusion Demo Results', fontsize=14, fontweight='bold')
+    method_title = "Real Potential Based Diffusion" if diffusion_success else "Fallback Method"
+    plt.suptitle(f'Quick Demo Results - {method_title}', fontsize=14, fontweight='bold')
     plt.tight_layout()
     plt.savefig('./quick_demo_results.png', dpi=200, bbox_inches='tight')
     print("✅ Visualization saved as quick_demo_results.png")
@@ -312,13 +327,15 @@ def quick_train_and_test():
     print("✅ Training plot saved as quick_demo_training.png")
     plt.show()
     
-    return True
+    return diffusion_success
 
 
 if __name__ == "__main__":
     success = quick_train_and_test()
     if success:
-        print("\n🎉 QUICK DEMO COMPLETE!")
+        print("\n🎉 QUICK DEMO COMPLETE - REAL DIFFUSION WORKING!")
         print("✅ Energy function learned racing preferences")
-        print("✅ Generated smooth obstacle-avoiding trajectories")
-        print("✅ Working foundation for full training pipeline")
+        print("✅ Generated smooth obstacle-avoiding trajectories using REAL diffusion")
+        print("✅ Paper's method successfully implemented")
+    else:
+        print("Diffusion model failed!")

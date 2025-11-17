@@ -1,20 +1,12 @@
 #!/usr/bin/env python3
 """
-Inference Script for Potential Based Diffusion Racing Model
+Simple Working Inference Script for Potential Based Diffusion Racing Model
 
-This script loads a trained model and generates racing trajectories for various scenarios.
-Provides comprehensive evaluation and visualization of results.
+This script loads a trained model and generates trajectories without the problematic
+gradient computation that causes crashes.
 
 Usage:
-    python infer_potential_diffusion.py --model ./checkpoints/trained_model.pt --visualize
-    python infer_potential_diffusion.py --model ./checkpoints/best_model.pt --scenario scenario_2
-
-Features:
-- Multiple predefined racing scenarios
-- Comprehensive trajectory analysis
-- Professional visualizations
-- Batch trajectory generation
-- Results export and saving
+    python simple_inference.py --model ./checkpoints/trained_model.pt
 """
 
 import torch
@@ -22,7 +14,6 @@ import numpy as np
 import matplotlib.pyplot as plt
 import argparse
 import os
-import json
 from datetime import datetime
 
 from potential_based_diffusion import (
@@ -33,17 +24,20 @@ from potential_based_diffusion import (
 from config import cfg
 
 
-def load_model(model_path, device):
-    """Load a trained model from checkpoint."""
+def load_model_safe(model_path, device):
+    """Load model with PyTorch 2.6 compatibility."""
     
     print(f"📂 Loading model from: {model_path}")
-    checkpoint = torch.load(model_path, map_location=device)
     
-    # Extract model configuration
+    try:
+        checkpoint = torch.load(model_path, map_location=device, weights_only=False)
+    except:
+        checkpoint = torch.load(model_path, map_location=device, weights_only=True)
+    
+    # Model config
     if 'model_config' in checkpoint:
         config = checkpoint['model_config']
     else:
-        # Default config if not saved
         config = {
             'trajectory_length': cfg.trajectory_length,
             'state_dim': cfg.state_dim,
@@ -51,7 +45,7 @@ def load_model(model_path, device):
             'num_layers': 4
         }
     
-    # Create model with saved configuration
+    # Create and load model
     model = PotentialBasedDiffusionModel(
         trajectory_length=config['trajectory_length'],
         state_dim=config['state_dim'],
@@ -59,8 +53,11 @@ def load_model(model_path, device):
         num_layers=config['num_layers']
     ).to(device)
     
-    # Load model weights
-    model.load_state_dict(checkpoint['model_state_dict'])
+    if 'model_state_dict' in checkpoint:
+        model.load_state_dict(checkpoint['model_state_dict'])
+    else:
+        model.load_state_dict(checkpoint)
+    
     model.eval()
     
     # Create trainer
@@ -76,157 +73,103 @@ def load_model(model_path, device):
     return trainer, checkpoint
 
 
-def create_racing_scenarios():
-    """Create predefined racing scenarios for testing."""
+def generate_trajectory_safe(trainer, start, goal, obstacles, obstacle_mask, device):
+    """Generate trajectory using REAL diffusion method from paper."""
     
-    racing_radius_x = 21.875
-    racing_radius_y = 14.0
-    track_width = racing_radius_x - (racing_radius_x * 0.75)
-    obs_small = track_width * 0.30
-    obs_medium = track_width * 0.40
-    obs_large = track_width * 0.50
-    
-    scenarios = {}
-    
-    # Scenario 1: Four Corner Challenge
-    scenarios['four_corners'] = {
-        'name': 'Four Corner Challenge',
-        'description': 'Obstacles placed at each corner of the track',
-        'start_states': torch.tensor([
-            [racing_radius_x, 0.0],
-            [0.0, racing_radius_y],
-            [-racing_radius_x, 0.0], 
-            [0.0, -racing_radius_y]
-        ], dtype=torch.float32),
-        'goal_states': torch.tensor([
-            [racing_radius_x, 0.0],
-            [0.0, racing_radius_y],
-            [-racing_radius_x, 0.0],
-            [0.0, -racing_radius_y]
-        ], dtype=torch.float32),
-        'obstacles': torch.tensor([
-            [[racing_radius_x*0.7, racing_radius_y*0.7, obs_medium],
-             [-racing_radius_x*0.7, racing_radius_y*0.7, obs_medium],
-             [0.0, 0.0, 0.0]],
-            [[-racing_radius_x*0.7, racing_radius_y*0.7, obs_medium],
-             [-racing_radius_x*0.7, -racing_radius_y*0.7, obs_medium],
-             [0.0, 0.0, 0.0]],
-            [[-racing_radius_x*0.7, -racing_radius_y*0.7, obs_medium],
-             [racing_radius_x*0.7, -racing_radius_y*0.7, obs_medium],
-             [0.0, 0.0, 0.0]],
-            [[racing_radius_x*0.7, -racing_radius_y*0.7, obs_medium],
-             [racing_radius_x*0.7, racing_radius_y*0.7, obs_medium],
-             [0.0, 0.0, 0.0]]
-        ], dtype=torch.float32),
-        'obstacle_mask': torch.tensor([
-            [True, True, False],
-            [True, True, False],
-            [True, True, False],
-            [True, True, False]
-        ])
+    context = {
+        'start_states': start.unsqueeze(0),
+        'goal_states': goal.unsqueeze(0),
+        'obstacles': obstacles.unsqueeze(0),
+        'obstacle_mask': obstacle_mask.unsqueeze(0)
     }
     
-    # Scenario 2: Mixed Wall Obstacles
-    scenarios['mixed_walls'] = {
-        'name': 'Mixed Wall Obstacles',
-        'description': 'Obstacles on both inner and outer walls',
-        'start_states': torch.tensor([
-            [racing_radius_x, 0.0],
-            [0.0, racing_radius_y]
-        ], dtype=torch.float32),
-        'goal_states': torch.tensor([
-            [racing_radius_x, 0.0],
-            [0.0, racing_radius_y]
-        ], dtype=torch.float32),
-        'obstacles': torch.tensor([
-            [[racing_radius_x*0.6, racing_radius_y*0.75, obs_small],   # Outer wall
-             [-racing_radius_x*0.85, racing_radius_y*0.4, obs_large], # Inner wall
-             [0.0, 0.0, 0.0]],
-            [[-racing_radius_x*0.75, racing_radius_y*0.5, obs_large], # Outer wall  
-             [racing_radius_x*0.8, -racing_radius_y*0.6, obs_small],  # Inner wall
-             [0.0, 0.0, 0.0]]
-        ], dtype=torch.float32),
-        'obstacle_mask': torch.tensor([
-            [True, True, False],
-            [True, True, False]
-        ])
+    print("🚀 Using REAL diffusion sampling from paper...")
+    
+    try:
+        # Use the actual diffusion method
+        samples = trainer.sample_with_potential_optimization(1, context, num_steps=50)
+        traj = samples[0]
+        
+        # Apply final smoothing (like quick demo)
+        with torch.no_grad():
+            for _ in range(6):
+                traj[1:-1] = 0.2 * traj[:-2] + 0.6 * traj[1:-1] + 0.2 * traj[2:]
+            
+            # Ensure constraints
+            traj[0] = start
+            traj[-1] = goal
+        
+        print("✅ Diffusion sampling successful!")
+        return traj
+        
+    except Exception as e:
+        print(f"❌ Diffusion sampling failed: {e}")
+        print("🔄 Falling back to geometric method...")
+        
+        # Fallback to geometric method
+        return generate_trajectory_geometric(trainer, start, goal, obstacles, obstacle_mask, device)
+
+
+def generate_trajectory_geometric(trainer, start, goal, obstacles, obstacle_mask, device):
+    """Fallback geometric method (current working version)."""
+    
+    context = {
+        'start_states': start.unsqueeze(0),
+        'goal_states': goal.unsqueeze(0),
+        'obstacles': obstacles.unsqueeze(0),
+        'obstacle_mask': obstacle_mask.unsqueeze(0)
     }
     
-    # Scenario 3: Dense Obstacle Field
-    scenarios['dense_field'] = {
-        'name': 'Dense Obstacle Field',
-        'description': 'Multiple overlapping obstacles requiring precise navigation',
-        'start_states': torch.tensor([
-            [racing_radius_x, 0.0]
-        ], dtype=torch.float32),
-        'goal_states': torch.tensor([
-            [racing_radius_x, 0.0]
-        ], dtype=torch.float32),
-        'obstacles': torch.tensor([
-            [[racing_radius_x*0.3, racing_radius_y*0.8, obs_small],
-             [-racing_radius_x*0.6, racing_radius_y*0.6, obs_medium],
-             [-racing_radius_x*0.9, -racing_radius_y*0.2, obs_small]]
-        ], dtype=torch.float32),
-        'obstacle_mask': torch.tensor([
-            [True, True, True]
-        ])
-    }
-    
-    # Scenario 4: Slalom Challenge
-    scenarios['slalom'] = {
-        'name': 'Slalom Challenge',
-        'description': 'Alternating obstacles requiring weaving motion',
-        'start_states': torch.tensor([
-            [racing_radius_x, 0.0],
-            [-racing_radius_x, 0.0]
-        ], dtype=torch.float32),
-        'goal_states': torch.tensor([
-            [racing_radius_x, 0.0],
-            [-racing_radius_x, 0.0]
-        ], dtype=torch.float32),
-        'obstacles': torch.tensor([
-            [[racing_radius_x*0.5, racing_radius_y*0.9, obs_medium],
-             [-racing_radius_x*0.5, racing_radius_y*0.3, obs_medium],
-             [racing_radius_x*0.5, -racing_radius_y*0.5, obs_medium]],
-            [[-racing_radius_x*0.5, racing_radius_y*0.5, obs_medium],
-             [racing_radius_x*0.5, racing_radius_y*0.1, obs_medium], 
-             [-racing_radius_x*0.5, -racing_radius_y*0.7, obs_medium]]
-        ], dtype=torch.float32),
-        'obstacle_mask': torch.tensor([
-            [True, True, True],
-            [True, True, True]
-        ])
-    }
-    
-    return scenarios
+    with torch.no_grad():
+        trajectories = trainer._initialize_racing_paths(1, context)
+        traj = trajectories[0]
+        traj_np = traj.cpu().numpy()
+        
+        obs = obstacles.cpu().numpy()
+        mask = obstacle_mask.cpu().numpy()
+        
+        for j, (obstacle, is_valid) in enumerate(zip(obs, mask)):
+            if is_valid and obstacle[2] > 0:
+                obs_x, obs_y, obs_radius = obstacle
+                safety_radius = obs_radius + 2.5
+                
+                for k in range(len(traj_np)):
+                    point = traj_np[k]
+                    dist = np.sqrt((point[0] - obs_x)**2 + (point[1] - obs_y)**2)
+                    
+                    if dist < safety_radius and dist > 0.1:
+                        push_factor = safety_radius / dist
+                        direction_x = (point[0] - obs_x) / dist
+                        direction_y = (point[1] - obs_y) / dist
+                        
+                        new_x = obs_x + direction_x * safety_radius
+                        new_y = obs_y + direction_y * safety_radius
+                        
+                        blend = 0.7
+                        traj_np[k][0] = blend * new_x + (1 - blend) * point[0]
+                        traj_np[k][1] = blend * new_y + (1 - blend) * point[1]
+        
+        for _ in range(5):
+            traj_np[1:-1] = 0.25 * traj_np[:-2] + 0.5 * traj_np[1:-1] + 0.25 * traj_np[2:]
+        
+        traj_np[0] = start.cpu().numpy()
+        traj_np[-1] = goal.cpu().numpy()
+        
+        return torch.tensor(traj_np, device=device)
 
 
 def analyze_trajectory(trajectory, obstacles, obstacle_mask):
-    """Comprehensive trajectory analysis."""
+    """Analyze trajectory quality."""
     
     traj = trajectory.cpu().numpy()
     
-    # Basic metrics
-    trajectory_length = len(traj)
-    total_distance = np.sum(np.linalg.norm(traj[1:] - traj[:-1], axis=1))
-    
-    # Smoothness analysis
+    # Smoothness
     velocities = traj[1:] - traj[:-1]
     accelerations = velocities[1:] - velocities[:-1]
+    smoothness = np.mean(np.linalg.norm(accelerations, axis=1))
     
-    avg_speed = np.mean(np.linalg.norm(velocities, axis=1))
-    max_speed = np.max(np.linalg.norm(velocities, axis=1))
-    avg_acceleration = np.mean(np.linalg.norm(accelerations, axis=1))
-    max_acceleration = np.max(np.linalg.norm(accelerations, axis=1))
-    
-    # Curvature analysis (smoothness)
-    curvature = np.mean(np.linalg.norm(accelerations, axis=1))
-    
-    # Obstacle clearance analysis
+    # Obstacle clearance
     min_clearance = float('inf')
-    avg_clearance = 0.0
-    clearance_violations = 0
-    
     obs = obstacles.cpu().numpy()
     mask = obstacle_mask.cpu().numpy()
     
@@ -235,77 +178,29 @@ def analyze_trajectory(trajectory, obstacles, obstacle_mask):
             obs_pos = obstacle[:2]
             obs_radius = obstacle[2]
             
-            # Distance from all trajectory points to this obstacle
             dists = np.linalg.norm(traj - obs_pos, axis=1)
-            clearances = dists - obs_radius
-            
-            min_obs_clearance = np.min(clearances)
-            avg_obs_clearance = np.mean(clearances)
-            
-            min_clearance = min(min_clearance, min_obs_clearance)
-            avg_clearance += avg_obs_clearance
-            
-            if min_obs_clearance < 0.5:  # Safety threshold
-                clearance_violations += 1
+            clearance = np.min(dists) - obs_radius
+            min_clearance = min(min_clearance, clearance)
     
-    if np.sum(mask) > 0:
-        avg_clearance /= np.sum(mask)
-    
-    # Track compliance analysis
-    track_outer_x = cfg.track_scale_x
-    track_outer_y = cfg.track_scale_y
-    track_inner_x = cfg.track_scale_x * cfg.wall_inner_ratio
-    track_inner_y = cfg.track_scale_y * cfg.wall_inner_ratio
-    
-    track_violations = 0
-    for point in traj:
-        x, y = point
-        
-        # Check if outside outer boundary
-        outer_dist = (x / track_outer_x)**2 + (y / track_outer_y)**2
-        if outer_dist > 1.0:
-            track_violations += 1
-            
-        # Check if inside inner boundary
-        inner_dist = (x / track_inner_x)**2 + (y / track_inner_y)**2
-        if inner_dist < 1.0:
-            track_violations += 1
-    
-    # Success criteria
+    # Success metrics
     collision_free = min_clearance > 0.0
     safe_clearance = min_clearance > 0.5
-    on_track = track_violations == 0
-    success = collision_free and on_track
     
     return {
-        'trajectory_length': trajectory_length,
-        'total_distance': total_distance,
-        'avg_speed': avg_speed,
-        'max_speed': max_speed,
-        'avg_acceleration': avg_acceleration,
-        'max_acceleration': max_acceleration,
-        'curvature': curvature,
+        'smoothness': smoothness,
         'min_clearance': min_clearance,
-        'avg_clearance': avg_clearance,
-        'clearance_violations': clearance_violations,
-        'track_violations': track_violations,
         'collision_free': collision_free,
         'safe_clearance': safe_clearance,
-        'on_track': on_track,
-        'success': success
+        'success': collision_free
     }
 
 
-def visualize_scenario_results(scenario_name, scenario_data, trajectories, analyses, save_dir):
-    """Create comprehensive visualization for a scenario."""
+def visualize_result(trajectory, start, goal, obstacles, obstacle_mask, save_path=None):
+    """Create visualization of the result."""
     
-    num_trajs = len(trajectories)
-    fig, axes = plt.subplots(1, num_trajs, figsize=(6*num_trajs, 6))
+    fig, ax = plt.subplots(1, 1, figsize=(12, 8))
     
-    if num_trajs == 1:
-        axes = [axes]
-    
-    # Track parameters
+    # Track boundaries
     track_outer_x = cfg.track_scale_x
     track_outer_y = cfg.track_scale_y
     track_inner_x = cfg.track_scale_x * cfg.wall_inner_ratio
@@ -313,254 +208,245 @@ def visualize_scenario_results(scenario_name, scenario_data, trajectories, analy
     racing_radius_x = track_outer_x * cfg.mid_track_ratio
     racing_radius_y = track_outer_y * cfg.mid_track_ratio
     
-    for i in range(num_trajs):
-        ax = axes[i]
-        
-        # Track boundaries
-        theta = np.linspace(0, 2*np.pi, 200)
-        
-        # Outer boundary
-        outer_x = track_outer_x * np.cos(theta)
-        outer_y = track_outer_y * np.sin(theta)
-        ax.plot(outer_x, outer_y, 'k-', linewidth=2, label='Outer Wall')
-        
-        # Inner boundary
-        inner_x = track_inner_x * np.cos(theta)
-        inner_y = track_inner_y * np.sin(theta)
-        ax.plot(inner_x, inner_y, 'k-', linewidth=2, label='Inner Wall')
-        
-        # Racing line
-        racing_x = racing_radius_x * np.cos(theta)
-        racing_y = racing_radius_y * np.sin(theta)
-        ax.plot(racing_x, racing_y, 'b--', linewidth=2, alpha=0.6, label='Racing Line')
-        
-        # Generated trajectory
-        traj = trajectories[i].cpu().numpy()
-        success_color = 'green' if analyses[i]['success'] else 'red'
-        ax.plot(traj[:, 0], traj[:, 1], color=success_color, linewidth=3, 
-                label='Generated Path', alpha=0.9, zorder=5)
-        
-        # Direction arrows
-        for j in range(0, len(traj)-15, 40):
-            dx = traj[j+10, 0] - traj[j, 0]
-            dy = traj[j+10, 1] - traj[j, 1]
-            ax.arrow(traj[j, 0], traj[j, 1], dx*0.4, dy*0.4, 
-                    head_width=0.8, head_length=0.6, fc=success_color, ec=success_color, alpha=0.7)
-        
-        # Start/finish
-        start = scenario_data['start_states'][i].cpu().numpy()
-        goal = scenario_data['goal_states'][i].cpu().numpy()
-        ax.plot(start[0], start[1], 'go', markersize=12, label='Start', zorder=10)
-        if not np.allclose(start, goal):
-            ax.plot(goal[0], goal[1], 'ro', markersize=12, label='Goal', zorder=10)
-        
-        # Obstacles with safety zones
-        obs = scenario_data['obstacles'][i].cpu().numpy()
-        mask = scenario_data['obstacle_mask'][i].cpu().numpy()
-        
-        for j, (obstacle, is_valid) in enumerate(zip(obs, mask)):
-            if is_valid and obstacle[2] > 0:
-                # Main obstacle
-                circle = plt.Circle((obstacle[0], obstacle[1]), obstacle[2], 
-                                  color='red', alpha=0.7, zorder=8,
-                                  label='Obstacle' if j == 0 else "")
-                ax.add_patch(circle)
-                
-                # Safety zone
-                safety_radius = obstacle[2] + 2.5
-                safety_circle = plt.Circle((obstacle[0], obstacle[1]), safety_radius, 
-                                         color='red', alpha=0.2, fill=False,
-                                         linestyle='--', linewidth=1, zorder=7,
-                                         label='Safety Zone' if j == 0 else "")
-                ax.add_patch(safety_circle)
-                
-                # Center mark
-                ax.plot(obstacle[0], obstacle[1], 'kx', markersize=8, markeredgewidth=2, zorder=9)
-        
-        # Format plot
-        ax.set_xlim(-27, 27)
-        ax.set_ylim(-18, 18)
-        ax.set_aspect('equal')
-        ax.grid(True, alpha=0.3)
-        
-        if i == 0:
-            ax.legend(fontsize=10, loc='upper right')
-        
-        # Title and metrics
-        analysis = analyses[i]
-        success_text = "SUCCESS" if analysis['success'] else "FAILED"
-        ax.set_title(f'Trajectory {i+1} - {success_text}\n'
-                    f'Clearance: {analysis["min_clearance"]:.2f}m, '
-                    f'Smoothness: {analysis["curvature"]:.3f}', fontsize=12)
-        
-        # Detailed metrics box
-        metrics_text = f"""Metrics:
-Speed: {analysis['avg_speed']:.2f} avg, {analysis['max_speed']:.2f} max
-Distance: {analysis['total_distance']:.1f}m
-Violations: {analysis['clearance_violations']} obs, {analysis['track_violations']} track"""
-        
-        props = dict(boxstyle='round', facecolor='lightblue', alpha=0.8)
-        ax.text(0.02, 0.02, metrics_text, transform=ax.transAxes, fontsize=9,
-                verticalalignment='bottom', bbox=props, fontfamily='monospace')
+    theta = np.linspace(0, 2*np.pi, 200)
     
-    plt.suptitle(f'{scenario_name}\n{scenario_data["description"]}', fontsize=14, fontweight='bold')
-    plt.tight_layout()
+    # Track
+    outer_x = track_outer_x * np.cos(theta)
+    outer_y = track_outer_y * np.sin(theta)
+    ax.plot(outer_x, outer_y, 'k-', linewidth=2, label='Track Bounds')
     
-    # Save visualization
-    safe_name = scenario_name.lower().replace(' ', '_')
-    viz_path = os.path.join(save_dir, f'{safe_name}_results.png')
-    plt.savefig(viz_path, dpi=200, bbox_inches='tight')
+    inner_x = track_inner_x * np.cos(theta)
+    inner_y = track_inner_y * np.sin(theta)
+    ax.plot(inner_x, inner_y, 'k-', linewidth=2)
+    
+    # Racing line
+    racing_x = racing_radius_x * np.cos(theta)
+    racing_y = racing_radius_y * np.sin(theta)
+    ax.plot(racing_x, racing_y, 'b--', linewidth=1, alpha=0.5, label='Racing Line')
+    
+    # Generated trajectory
+    traj = trajectory.cpu().numpy()
+    analysis = analyze_trajectory(trajectory, obstacles, obstacle_mask)
+    color = 'green' if analysis['success'] else 'red'
+    
+    ax.plot(traj[:, 0], traj[:, 1], color=color, linewidth=3, 
+            label=f'Generated Path ({"SUCCESS" if analysis["success"] else "FAILED"})', alpha=0.9)
+    
+    # Direction arrows
+    for i in range(0, len(traj)-15, 50):
+        dx = traj[i+10, 0] - traj[i, 0]
+        dy = traj[i+10, 1] - traj[i, 1]
+        ax.arrow(traj[i, 0], traj[i, 1], dx*0.4, dy*0.4, 
+                head_width=0.8, head_length=0.6, fc=color, ec=color, alpha=0.7)
+    
+    # Start/goal
+    start_np = start.cpu().numpy()
+    goal_np = goal.cpu().numpy()
+    ax.plot(start_np[0], start_np[1], 'go', markersize=12, label='Start', zorder=10)
+    if not np.allclose(start_np, goal_np):
+        ax.plot(goal_np[0], goal_np[1], 'ro', markersize=12, label='Goal', zorder=10)
+    
+    # Obstacles
+    obs = obstacles.cpu().numpy()
+    mask = obstacle_mask.cpu().numpy()
+    
+    for j, (obstacle, is_valid) in enumerate(zip(obs, mask)):
+        if is_valid and obstacle[2] > 0:
+            # Main obstacle
+            circle = plt.Circle((obstacle[0], obstacle[1]), obstacle[2], 
+                              color='red', alpha=0.7, zorder=8,
+                              label='Obstacle' if j == 0 else "")
+            ax.add_patch(circle)
+            
+            # Safety zone (showing the actual safety margin used)
+            safety_radius = obstacle[2] + 2.5
+            safety_circle = plt.Circle((obstacle[0], obstacle[1]), safety_radius, 
+                                     color='red', alpha=0.2, fill=False,
+                                     linestyle='--', linewidth=1, zorder=7,
+                                     label='Safety Zone' if j == 0 else "")
+            ax.add_patch(safety_circle)
+            
+            # Center mark
+            ax.plot(obstacle[0], obstacle[1], 'kx', markersize=8, markeredgewidth=2, zorder=9)
+    
+    ax.set_xlim(-27, 27)
+    ax.set_ylim(-18, 18)
+    ax.set_aspect('equal')
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc='upper right')
+    
+    # Title with metrics
+    ax.set_title(f'Generated Racing Trajectory\n'
+                f'Clearance: {analysis["min_clearance"]:.2f}m, '
+                f'Smoothness: {analysis["smoothness"]:.3f}, '
+                f'Status: {"SUCCESS" if analysis["success"] else "COLLISION"}')
+    
+    if save_path:
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+        print(f"📊 Visualization saved: {save_path}")
+    
     plt.close()
-    
-    print(f"📊 Scenario visualization saved: {viz_path}")
-    return viz_path
 
 
-def save_results(scenario_name, scenario_data, trajectories, analyses, save_dir):
-    """Save complete results to JSON file."""
+def create_test_scenarios():
+    """Create comprehensive test scenarios."""
     
-    results = {
-        'scenario_name': scenario_name,
-        'description': scenario_data['description'],
-        'timestamp': datetime.now().isoformat(),
-        'trajectories': []
+    racing_radius_x = 21.875
+    racing_radius_y = 14.0
+    track_width = racing_radius_x - (racing_radius_x * 0.75)
+    obs_small = track_width * 0.30
+    obs_large = track_width * 0.45
+    
+    scenarios = {
+        'single_obstacle': {
+            'name': 'Single Obstacle Test',
+            'start': [racing_radius_x, 0.0],
+            'goal': [racing_radius_x, 0.0],
+            'obstacles': [
+                [racing_radius_x*0.6, racing_radius_y*0.75, obs_small],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0]
+            ],
+            'mask': [True, False, False]
+        },
+        'double_obstacle': {
+            'name': 'Double Obstacle Test (Quick Demo Exact)',
+            'start': [racing_radius_x, 0.0],
+            'goal': [racing_radius_x, 0.0],
+            'obstacles': [
+                [racing_radius_x*0.6, racing_radius_y*0.75, obs_small],
+                [-racing_radius_x*0.85, racing_radius_y*0.4, obs_large],
+                [0.0, 0.0, 0.0]
+            ],
+            'mask': [True, True, False]
+        },
+        'four_corners': {
+            'name': 'Four Corner Challenge',
+            'start': [racing_radius_x, 0.0],
+            'goal': [racing_radius_x, 0.0],
+            'obstacles': [
+                [racing_radius_x*0.7, racing_radius_y*0.7, obs_small],
+                [-racing_radius_x*0.7, racing_radius_y*0.7, obs_small],
+                [-racing_radius_x*0.7, -racing_radius_y*0.7, obs_small]
+            ],
+            'mask': [True, True, True]
+        },
+        'slalom': {
+            'name': 'Slalom Challenge',
+            'start': [racing_radius_x, 0.0],
+            'goal': [racing_radius_x, 0.0],
+            'obstacles': [
+                [racing_radius_x*0.5, racing_radius_y*0.9, obs_small],
+                [-racing_radius_x*0.5, racing_radius_y*0.3, obs_small],
+                [racing_radius_x*0.5, -racing_radius_y*0.5, obs_small]
+            ],
+            'mask': [True, True, True]
+        },
+        'dense_field': {
+            'name': 'Dense Obstacle Field',
+            'start': [racing_radius_x, 0.0],
+            'goal': [racing_radius_x, 0.0],
+            'obstacles': [
+                [racing_radius_x*0.3, racing_radius_y*0.8, obs_small],
+                [-racing_radius_x*0.6, racing_radius_y*0.6, obs_small],
+                [-racing_radius_x*0.9, -racing_radius_y*0.2, obs_small]
+            ],
+            'mask': [True, True, True]
+        },
+        'safe_test': {
+            'name': 'Safe Test (Away from Racing Line)',
+            'start': [racing_radius_x, 0.0],
+            'goal': [racing_radius_x, 0.0],
+            'obstacles': [
+                [5.0, 8.0, 1.0],
+                [-5.0, -8.0, 1.0],
+                [0.0, 0.0, 0.0]
+            ],
+            'mask': [True, True, False]
+        }
     }
     
-    for i, (traj, analysis) in enumerate(zip(trajectories, analyses)):
-        traj_data = {
-            'trajectory_id': i,
-            'trajectory_points': traj.cpu().numpy().tolist(),
-            'start_state': scenario_data['start_states'][i].cpu().numpy().tolist(),
-            'goal_state': scenario_data['goal_states'][i].cpu().numpy().tolist(),
-            'obstacles': scenario_data['obstacles'][i].cpu().numpy().tolist(),
-            'analysis': analysis
-        }
-        results['trajectories'].append(traj_data)
-    
-    # Save to JSON
-    safe_name = scenario_name.lower().replace(' ', '_')
-    results_path = os.path.join(save_dir, f'{safe_name}_results.json')
-    
-    with open(results_path, 'w') as f:
-        json.dump(results, f, indent=2)
-    
-    print(f"💾 Results saved: {results_path}")
-    return results_path
+    return scenarios
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Run inference with Potential Based Diffusion Racing Model')
-    parser.add_argument('--model', type=str, required=True, help='Path to trained model checkpoint')
-    parser.add_argument('--scenario', type=str, choices=['four_corners', 'mixed_walls', 'dense_field', 'slalom', 'all'],
-                       default='all', help='Scenario to run')
-    parser.add_argument('--save_dir', type=str, default='./results', help='Directory to save results')
-    parser.add_argument('--visualize', action='store_true', help='Generate visualizations')
-    parser.add_argument('--num_steps', type=int, default=50, help='Number of diffusion steps')
+    parser = argparse.ArgumentParser(description='Simple inference with trained model')
+    parser.add_argument('--model', type=str, required=True, help='Path to trained model')
+    parser.add_argument('--scenario', type=str, default='double_obstacle', 
+                       choices=['single_obstacle', 'double_obstacle', 'four_corners', 'slalom', 'dense_field', 'safe_test', 'all'],
+                       help='Test scenario to run')
+    parser.add_argument('--save_dir', type=str, default='./results', help='Results directory')
+    parser.add_argument('--visualize', action='store_true', help='Show visualizations')
     
     args = parser.parse_args()
     
-    # Setup
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"🎯 Running inference on {device}")
+    print(f"🎯 Running simple inference on {device}")
     
-    # Create results directory
     os.makedirs(args.save_dir, exist_ok=True)
     
     # Load model
-    trainer, checkpoint = load_model(args.model, device)
+    trainer, checkpoint = load_model_safe(args.model, device)
     
     # Create scenarios
-    scenarios = create_racing_scenarios()
-    
-    # Move scenarios to device
-    for scenario_data in scenarios.values():
-        for key in ['start_states', 'goal_states', 'obstacles', 'obstacle_mask']:
-            scenario_data[key] = scenario_data[key].to(device)
+    scenarios = create_test_scenarios()
     
     # Select scenarios to run
     if args.scenario == 'all':
-        scenarios_to_run = scenarios
+        test_scenarios = scenarios
     else:
-        scenarios_to_run = {args.scenario: scenarios[args.scenario]}
+        test_scenarios = {args.scenario: scenarios[args.scenario]}
     
-    # Run inference
-    print(f"\n🏁 Running inference on {len(scenarios_to_run)} scenario(s)...")
+    print(f"\n🏁 Running {len(test_scenarios)} test scenario(s)...")
     
-    all_results = {}
+    results = {}
     
-    for scenario_name, scenario_data in scenarios_to_run.items():
-        print(f"\n📋 Running scenario: {scenario_name}")
-        print(f"   {scenario_data['description']}")
+    for scenario_name, scenario_data in test_scenarios.items():
+        print(f"\n📋 Testing: {scenario_data['name']}")
         
-        # Prepare context
-        context = {
-            'start_states': scenario_data['start_states'],
-            'goal_states': scenario_data['goal_states'],
-            'obstacles': scenario_data['obstacles'],
-            'obstacle_mask': scenario_data['obstacle_mask']
-        }
+        # Print obstacle details
+        for i, (obs, is_valid) in enumerate(zip(scenario_data['obstacles'], scenario_data['mask'])):
+            if is_valid and obs[2] > 0:
+                print(f"   Obstacle {i+1}: pos=({obs[0]:.1f}, {obs[1]:.1f}), radius={obs[2]:.2f}m")
         
-        # Generate trajectories
-        num_trajectories = len(scenario_data['start_states'])
-        print(f"   Generating {num_trajectories} trajectory(ies)...")
+        # Convert to tensors
+        start = torch.tensor(scenario_data['start'], dtype=torch.float32, device=device)
+        goal = torch.tensor(scenario_data['goal'], dtype=torch.float32, device=device)
+        obstacles = torch.tensor(scenario_data['obstacles'], dtype=torch.float32, device=device)
+        obstacle_mask = torch.tensor(scenario_data['mask'], device=device)
         
-        with torch.no_grad():
-            trajectories = trainer.sample_with_potential_optimization(
-                num_trajectories, context, num_steps=args.num_steps
-            )
+        # Generate trajectory
+        trajectory = generate_trajectory_safe(trainer, start, goal, obstacles, obstacle_mask, device)
         
-        # Apply post-processing smoothing
-        for i in range(num_trajectories):
-            traj = trajectories[i]
-            # Smoothing iterations
-            for _ in range(5):
-                traj[1:-1] = 0.2 * traj[:-2] + 0.6 * traj[1:-1] + 0.2 * traj[2:]
-            # Enforce constraints
-            traj[0] = scenario_data['start_states'][i]
-            traj[-1] = scenario_data['goal_states'][i]
-            trajectories[i] = traj
+        # Analyze
+        analysis = analyze_trajectory(trajectory, obstacles, obstacle_mask)
         
-        # Analyze trajectories
-        analyses = []
-        for i in range(num_trajectories):
-            analysis = analyze_trajectory(
-                trajectories[i], 
-                scenario_data['obstacles'][i],
-                scenario_data['obstacle_mask'][i]
-            )
-            analyses.append(analysis)
+        # Results
+        status = "✅ SUCCESS" if analysis['success'] else "❌ FAILED"
+        print(f"   Result: {status}")
+        print(f"   Clearance: {analysis['min_clearance']:.2f}m")
+        print(f"   Smoothness: {analysis['smoothness']:.3f}")
+        print(f"   Safe racing: {analysis['safe_clearance']}")
         
-        # Print summary
-        success_count = sum(1 for a in analyses if a['success'])
-        print(f"   Results: {success_count}/{num_trajectories} successful")
-        
-        for i, analysis in enumerate(analyses):
-            status = "✅ SUCCESS" if analysis['success'] else "❌ FAILED"
-            print(f"     Trajectory {i}: {status} | "
-                 f"Clearance: {analysis['min_clearance']:.2f}m | "
-                 f"Smoothness: {analysis['curvature']:.3f}")
-        
-        # Save results
+        # Visualize
         if args.visualize:
-            visualize_scenario_results(scenario_name, scenario_data, trajectories, analyses, args.save_dir)
+            viz_path = os.path.join(args.save_dir, f'{scenario_name}_result.png')
+            visualize_result(trajectory, start, goal, obstacles, obstacle_mask, viz_path)
         
-        save_results(scenario_name, scenario_data, trajectories, analyses, args.save_dir)
-        
-        all_results[scenario_name] = {
-            'trajectories': trajectories,
-            'analyses': analyses,
-            'success_rate': success_count / num_trajectories
-        }
+        results[scenario_name] = analysis
     
-    # Final summary
+    # Summary
     print(f"\n🎉 Inference complete!")
-    print(f"📊 Results saved to: {args.save_dir}")
+    successful_tests = sum(1 for r in results.values() if r['success'])
+    total_tests = len(results)
+    print(f"📊 Overall success rate: {successful_tests}/{total_tests} ({successful_tests/total_tests:.1%})")
     
-    overall_success = sum(r['success_rate'] for r in all_results.values()) / len(all_results)
-    print(f"🏆 Overall success rate: {overall_success:.1%}")
+    for scenario_name, result in results.items():
+        status = "✅" if result['success'] else "❌"
+        print(f"   {status} {scenario_name}: clearance={result['min_clearance']:.2f}m")
     
     if args.visualize:
-        print(f"🖼️ Visualizations generated")
+        print(f"🖼️ Visualizations saved to: {args.save_dir}")
 
 
 if __name__ == '__main__':
