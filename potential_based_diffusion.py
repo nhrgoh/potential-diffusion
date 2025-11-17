@@ -5,7 +5,7 @@ import numpy as np
 from typing import Dict, Optional
 import math
 
-from potential_config import cfg
+from config import cfg
 
 class PotentialBasedDiffusionModel(nn.Module):
     """
@@ -13,7 +13,7 @@ class PotentialBasedDiffusionModel(nn.Module):
     Based on the actual paper: learns energy functions that can be optimized via gradients.
     """
     
-    def __init__(self, trajectory_length=50, state_dim=2, hidden_dim=128, num_layers=4):
+    def __init__(self, trajectory_length=500, state_dim=2, hidden_dim=128, num_layers=4):
         super().__init__()
         
         self.trajectory_length = trajectory_length
@@ -192,9 +192,9 @@ class PotentialBasedTrainer:
             # Add smoothness energy
             smoothness_energy = self._compute_smoothness_energy(q)
             
-            # Total energy with REDUCED obstacle avoidance
+            # Total energy with balanced weights
             total_energy = (model_energy + 
-                          obstacle_energy * 8.0 +   # Reduced from 15.0 to 8.0
+                          obstacle_energy * 8.0 +
                           track_energy * 2.0 + 
                           smoothness_energy * 1.0)
             
@@ -207,8 +207,8 @@ class PotentialBasedTrainer:
             
             # Update step: q^{s-1} = q^s - γε + ξ
             with torch.no_grad():
-                gamma = 0.02  # Larger step size for better convergence
-                sigma_s = 0.005  # Less noise for smoother paths
+                gamma = 0.02  # Step size
+                sigma_s = 0.005  # Noise level
                 
                 xi = torch.randn_like(q) * sigma_s  # Gaussian noise
                 q = q - gamma * energy_grad + xi
@@ -243,8 +243,8 @@ class PotentialBasedTrainer:
                     diff = q[b] - obs_pos.unsqueeze(0)  # [T, 2]
                     dist = torch.norm(diff, dim=-1)  # [T]
                     
-                    # Strong exponential repulsion when close - REDUCED safety margin
-                    safety_margin = 2.5  # Reduced from 3.5 to make closer passes
+                    # Strong exponential repulsion when close
+                    safety_margin = 2.5
                     repulsion = torch.exp(-(dist - obs_radius) / safety_margin)
                     obs_energy = repulsion.sum()
                     batch_energy += obs_energy
@@ -308,20 +308,18 @@ class PotentialBasedTrainer:
             is_full_loop = torch.norm(start - goal) < 1.0
             
             if is_full_loop:
-                # SINGLE clean counterclockwise loop 
+                # Clean counterclockwise loop 
                 start_angle = torch.atan2(start[1], start[0])
                 
-                # Clean full loop: exactly 360 degrees counterclockwise
-                angle_span = 2.05 * math.pi  # 369 degrees - just over full circle for closure
-                
-                print(f"Sample {b+1}: start_angle={start_angle*180/math.pi:.0f}°, spanning {angle_span*180/math.pi:.0f}° counterclockwise")
+                # Clean full loop: just over 360 degrees
+                angle_span = 2.05 * math.pi
                 
                 # Create smooth counterclockwise path
                 for t in range(cfg.trajectory_length):
                     alpha = t / (cfg.trajectory_length - 1)
-                    current_angle = start_angle + alpha * angle_span  # Clean progression
+                    current_angle = start_angle + alpha * angle_span
                     
-                    # Very small variations to avoid perfect circles
+                    # Small variations to avoid perfect circles
                     radius_var = 0.3 * torch.sin(current_angle * 3)
                     radius_x = racing_radius_x + radius_var
                     radius_y = racing_radius_y + radius_var * 0.8
@@ -334,7 +332,7 @@ class PotentialBasedTrainer:
                 q[b, -1] = start  # Close the loop
                 
             else:
-                # Partial path (original code for non-loops)
+                # Partial path
                 start_angle = torch.atan2(start[1], start[0])
                 goal_angle = torch.atan2(goal[1], goal[0])
                 
@@ -401,13 +399,13 @@ def create_potential_training_data(batch_size=16, device='cuda'):
         starts.append(points[0])
         goals.append(points[-1])
         
-        # Add obstacles within track (25-50% of track width)
+        # Add obstacles within track
         obs_positions = []
         obs_mask = []
         
         # Random number of obstacles (1-3)
         num_obs = np.random.randint(1, 4)  # 1, 2, or 3 obstacles
-        track_width = racing_radius_x - (racing_radius_x * 0.6)  # Approximate track width
+        track_width = racing_radius_x - (racing_radius_x * 0.75)  # Approximate track width
         
         for k in range(3):
             if k < num_obs:
@@ -424,7 +422,7 @@ def create_potential_training_data(batch_size=16, device='cuda'):
                 
                 # Obstacle size: 25-50% of track width
                 obs_size = np.random.uniform(0.25 * track_width, 0.5 * track_width)
-                obs_size = np.clip(obs_size, 2.5, 4.5)  # Reasonable size limits
+                obs_size = np.clip(obs_size, 1.0, 2.0)  # Reasonable size limits
                 
                 obs_positions.append([obs_x, obs_y, obs_size])
                 obs_mask.append(True)
