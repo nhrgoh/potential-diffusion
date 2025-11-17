@@ -274,7 +274,7 @@ def test_potential_based_racing_fixed():
                 verticalalignment='top', bbox=props)
     
     plt.tight_layout()
-    plt.savefig('./potential_racing_fixed.png', dpi=200, bbox_inches='tight')
+    plt.savefig('./potential_racing.png', dpi=200, bbox_inches='tight')
     print("✅ Plot saved as potential_racing_fixed.png")
     plt.show()
     
