@@ -73,41 +73,46 @@ def load_model_safe(model_path, device):
     return trainer, checkpoint
 
 
-def generate_trajectory_safe(trainer, start, goal, obstacles, obstacle_mask, device):
-    """Generate trajectory using REAL diffusion method from paper."""
-    
+def generate_trajectory_safe(trainer, start, goal, obstacles, obstacle_mask, device, num_steps=50):
+    """
+    Generate a trajectory using the real diffusion sampler.
+    Phase 1 version: NO fallback. If sampling fails, we WANT to see the error.
+    """
+
     context = {
         'start_states': start.unsqueeze(0),
         'goal_states': goal.unsqueeze(0),
         'obstacles': obstacles.unsqueeze(0),
         'obstacle_mask': obstacle_mask.unsqueeze(0)
     }
-    
-    print("🚀 Using REAL diffusion sampling from paper...")
-    
-    try:
-        # Use the actual diffusion method
-        samples = trainer.sample_with_potential_optimization(1, context, num_steps=50)
-        traj = samples[0]
-        
-        # Apply final smoothing (like quick demo)
-        with torch.no_grad():
-            for _ in range(6):
-                traj[1:-1] = 0.2 * traj[:-2] + 0.6 * traj[1:-1] + 0.2 * traj[2:]
-            
-            # Ensure constraints
-            traj[0] = start
-            traj[-1] = goal
-        
-        print("✅ Diffusion sampling successful!")
-        return traj
-        
-    except Exception as e:
-        print(f"❌ Diffusion sampling failed: {e}")
-        print("🔄 Falling back to geometric method...")
-        
-        # Fallback to geometric method
-        return generate_trajectory_geometric(trainer, start, goal, obstacles, obstacle_mask, device)
+
+    print(f"[INFO] Running diffusion sampler (num_steps={num_steps})...")
+
+    # --- CALL THE DIFFUSION SAMPLER DIRECTLY ---
+    samples = trainer.sample_with_potential_optimization(
+        num_samples=1,
+        context=context,
+        num_steps=num_steps
+    )
+
+    traj = samples[0]
+
+    # --- Optional smoothing pass ---
+    with torch.no_grad():
+        for _ in range(6):
+            traj[1:-1] = (
+                0.2 * traj[:-2] +
+                0.6 * traj[1:-1] +
+                0.2 * traj[2:]
+            )
+
+        # Enforce start/goal
+        traj[0] = start
+        traj[-1] = goal
+
+    print("[INFO] Diffusion trajectory generated successfully.")
+    return traj
+
 
 
 def generate_trajectory_geometric(trainer, start, goal, obstacles, obstacle_mask, device):
@@ -131,7 +136,7 @@ def generate_trajectory_geometric(trainer, start, goal, obstacles, obstacle_mask
         for j, (obstacle, is_valid) in enumerate(zip(obs, mask)):
             if is_valid and obstacle[2] > 0:
                 obs_x, obs_y, obs_radius = obstacle
-                safety_radius = obs_radius + 2.5
+                safety_radius = obs_radius + 1
                 
                 for k in range(len(traj_np)):
                     point = traj_np[k]
@@ -165,22 +170,28 @@ def analyze_trajectory(trajectory, obstacles, obstacle_mask):
     
     # Smoothness
     velocities = traj[1:] - traj[:-1]
-    accelerations = velocities[1:] - velocities[:-1]
-    smoothness = np.mean(np.linalg.norm(accelerations, axis=1))
+    accelerations = velocities[1:] - velocities[:-1] if velocities.shape[0] >= 2 else np.array([])
+    smoothness = np.mean(np.linalg.norm(accelerations, axis=1)) if accelerations.size > 0 else 0.0
     
     # Obstacle clearance
     min_clearance = float('inf')
     obs = obstacles.cpu().numpy()
     mask = obstacle_mask.cpu().numpy()
     
+    any_obstacle = False
     for j, (obstacle, is_valid) in enumerate(zip(obs, mask)):
         if is_valid and obstacle[2] > 0:
+            any_obstacle = True
             obs_pos = obstacle[:2]
             obs_radius = obstacle[2]
             
             dists = np.linalg.norm(traj - obs_pos, axis=1)
             clearance = np.min(dists) - obs_radius
             min_clearance = min(min_clearance, clearance)
+    
+    if not any_obstacle:
+        # No obstacles: define clearance as large positive to avoid inf in prints
+        min_clearance = 999.0
     
     # Success metrics
     collision_free = min_clearance > 0.0
@@ -229,6 +240,14 @@ def visualize_result(trajectory, start, goal, obstacles, obstacle_mask, save_pat
     analysis = analyze_trajectory(trajectory, obstacles, obstacle_mask)
     color = 'green' if analysis['success'] else 'red'
     
+    # Protect title values from inf/nan
+    min_clear = analysis['min_clearance']
+    if not np.isfinite(min_clear):
+        min_clear = -999.0
+    smooth_val = analysis['smoothness']
+    if not np.isfinite(smooth_val):
+        smooth_val = 0.0
+    
     ax.plot(traj[:, 0], traj[:, 1], color=color, linewidth=3, 
             label=f'Generated Path ({"SUCCESS" if analysis["success"] else "FAILED"})', alpha=0.9)
     
@@ -259,7 +278,7 @@ def visualize_result(trajectory, start, goal, obstacles, obstacle_mask, save_pat
             ax.add_patch(circle)
             
             # Safety zone (showing the actual safety margin used)
-            safety_radius = obstacle[2] + 2.5
+            safety_radius = obstacle[2] + 1
             safety_circle = plt.Circle((obstacle[0], obstacle[1]), safety_radius, 
                                      color='red', alpha=0.2, fill=False,
                                      linestyle='--', linewidth=1, zorder=7,
@@ -275,10 +294,9 @@ def visualize_result(trajectory, start, goal, obstacles, obstacle_mask, save_pat
     ax.grid(True, alpha=0.3)
     ax.legend(loc='upper right')
     
-    # Title with metrics
+    # Title with metrics (use safe values)
     ax.set_title(f'Generated Racing Trajectory\n'
-                f'Clearance: {analysis["min_clearance"]:.2f}m, '
-                f'Smoothness: {analysis["smoothness"]:.3f}, '
+                f'Clearance: {min_clear:.2f}, Smoothness: {smooth_val:.3f}, '
                 f'Status: {"SUCCESS" if analysis["success"] else "COLLISION"}')
     
     if save_path:

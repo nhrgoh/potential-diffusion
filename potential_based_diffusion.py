@@ -60,26 +60,28 @@ class PotentialBasedDiffusionModel(nn.Module):
         """
         Forward pass to compute energy E(q_{1:T}, s, q_st, q_e, C)
         Returns energy gradients for denoising (as in Equation 4 of paper).
+        timesteps expected in normalized [0,1] range (float tensor shape [B])
         """
         B, T, D = trajectories.shape
         
-        # Time embedding
-        t_emb = self.time_embed(timesteps.float().unsqueeze(-1))
+        # Time embedding: timesteps is [B]
+        t_emb = self.time_embed(timesteps.float().unsqueeze(-1))  # [B, hidden_dim]
         
         # Trajectory embedding
-        h = self.input_proj(trajectories)
+        h = self.input_proj(trajectories)  # [B, T, hidden_dim]
         h = h + self.pos_embed[:T].unsqueeze(0)
-        h = h + t_emb.unsqueeze(1)
+        h = h + t_emb.unsqueeze(1)  # broadcast time embedding to every waypoint
         
         # Add context
         if context is not None:
             if 'start_states' in context:
                 start_feat = self.start_embed(context['start_states'])
-                h[:, 0] = h[:, 0] + start_feat  # Add to first position
-                
+                # start_feat shape: [B, hidden_dim] -> apply to first position
+                h[:, 0] = h[:, 0] + start_feat.squeeze(1) if start_feat.ndim == 3 else h[:,0] + start_feat
+                                
             if 'goal_states' in context:
                 goal_feat = self.goal_embed(context['goal_states'])
-                h[:, -1] = h[:, -1] + goal_feat  # Add to last position
+                h[:, -1] = h[:, -1] + goal_feat.squeeze(1) if goal_feat.ndim == 3 else h[:, -1] + goal_feat
         
         # Apply MLP layers with residual connections
         for layer in self.layers:
@@ -141,8 +143,11 @@ class PotentialBasedTrainer:
         # Enable gradients for energy computation
         noisy_trajectories.requires_grad_(True)
         
+        # normalize time to [0, 1]
+        t_norm = timesteps.float() / max(self.scheduler.num_timesteps - 1, 1)
+
         # Compute energy
-        energy = self.model(noisy_trajectories, timesteps, context)
+        energy = self.model(noisy_trajectories, t_norm, context)
         
         # Compute energy gradients (this should equal the noise)
         energy_grad = torch.autograd.grad(
@@ -158,103 +163,111 @@ class PotentialBasedTrainer:
         return loss
     
     def sample_with_potential_optimization(self, num_samples, context, num_steps=50):
-        """FIXED: Proper diffusion sampling with gradient computation for inference."""
-        
+        """Proper diffusion sampling with gradient computation."""
+
         self.model.eval()
-        
-        with torch.enable_grad():  # Enable gradients for inference
-            # Initialize trajectories
+
+        with torch.enable_grad():
+            # Initialize trajectory near racing line
             q = self._initialize_racing_paths(num_samples, context)
-            
-            # CRITICAL FIX: Detach and require gradients
             q = q.detach().requires_grad_(True)
-            
-            print(f"🔄 Running {num_steps} diffusion steps...")
-            
+
+            print(f"[INFO] Running diffusion sampler ({num_steps} steps)...")
+
             for step in range(num_steps):
-                if step % 10 == 0:
-                    print(f"   Step {step}/{num_steps}")
-                
-                # Clear any existing gradients
-                if q.grad is not None:
-                    q.grad.zero_()
-                
-                try:
-                    # Compute total energy using the learned model + constraints
-                    total_energy = self._compute_composed_energy_fixed(q, step, context)
-                    
-                    # Compute gradients w.r.t. trajectories
-                    energy_grad = torch.autograd.grad(
-                        outputs=total_energy.sum(),  # Sum for scalar
-                        inputs=q,
-                        create_graph=False,
-                        retain_graph=False,
-                        only_inputs=True
-                    )[0]
-                    
-                    # Diffusion step (following paper)
-                    step_size = 0.02 * (1.0 - step / num_steps)  # Decreasing step size
-                    noise_scale = 0.01 * (1.0 - step / num_steps)  # Decreasing noise
-                    noise = torch.randn_like(q) * noise_scale
-                    
-                    # Update trajectories (gradient descent on energy)
-                    with torch.no_grad():
-                        q_new = q - step_size * energy_grad + noise
-                        
-                        # Enforce start/goal constraints
-                        q_new[:, 0] = context['start_states']
-                        q_new[:, -1] = context['goal_states'] 
-                        
-                        # Re-enable gradients for next iteration
-                        q = q_new.detach().requires_grad_(True)
-                        
-                except Exception as e:
-                    print(f"⚠️ Diffusion step {step} failed: {e}")
-                    # Fallback: simple smoothing step
-                    with torch.no_grad():
-                        q_np = q.detach().cpu().numpy()
-                        for i in range(len(q_np)):
-                            q_np[i, 1:-1] = 0.3 * q_np[i, :-2] + 0.4 * q_np[i, 1:-1] + 0.3 * q_np[i, 2:]
-                        q = torch.tensor(q_np, device=q.device, requires_grad=True)
-            
-            print("✅ Diffusion sampling complete")
+
+                # Compute energies
+                (
+                    total_energy,
+                    model_energy,
+                    obstacle_energy,
+                    track_energy,
+                    smoothness_energy
+                ) = self._compute_composed_energy_fixed(q, step, num_steps, context)
+
+                # Compute gradient wrt trajectory
+                energy_grad = torch.autograd.grad(
+                    outputs=total_energy.sum(),
+                    inputs=q,
+                    create_graph=False,
+                    retain_graph=False,
+                    only_inputs=True
+                )[0]
+
+                # Debug prints (only a few steps) - show energy_grad norm (not q.grad)
+                if step in (0, num_steps//2, num_steps-1):
+                    try:
+                        print(
+                            f"[STEP {step}] "
+                            f"E_model={model_energy.mean().item():.3f} | "
+                            f"E_obs={obstacle_energy.mean().item():.3f} | "
+                            f"E_track={track_energy.mean().item():.3f} | "
+                            f"E_smooth={smoothness_energy.mean().item():.3f} | "
+                            f"|grad|={energy_grad.norm().item():.3f}"
+                        )
+                    except Exception:
+                        # in rare cases shapes/NaNs might break printing; continue silently
+                        pass
+
+                # Step-size and noise
+                # Use denom (num_steps-1) so last step has small but non-zero multiplier
+                denom = max(num_steps - 1, 1)
+                step_size = 0.02 * (1.0 - (step / denom))
+                noise_scale = 0.01 * (1.0 - (step / denom))
+                noise = torch.randn_like(q) * noise_scale
+
+                # Update trajectory
+                with torch.no_grad():
+                    q_new = q - step_size * energy_grad + noise
+
+                    # Enforce boundary constraints
+                    q_new[:, 0] = context['start_states']
+                    q_new[:, -1] = context['goal_states']
+
+                    # Enable gradient for next iteration
+                    q = q_new.detach().requires_grad_(True)
+
+            print("[INFO] Diffusion sampling complete.")
             return q.detach()
 
 
-    def _compute_composed_energy_fixed(self, trajectories, timestep, context):
-        """FIXED: Compute composed energy that works with gradients."""
-        
+    def _compute_composed_energy_fixed(self, trajectories, step, num_steps, context):
+        """
+        Compute composed energy with correct normalized time and full gradient support.
+        This version is used during sampling.
+        """
         batch_size = trajectories.shape[0]
-        
-        # 1. Model energy (learned from training)
-        try:
-            # Create timestep tensor
-            t = torch.full((batch_size,), timestep / 100.0, device=trajectories.device)
-            model_energy = self.model(trajectories, t, context)
-        except:
-            # Fallback if model fails
-            model_energy = torch.zeros(batch_size, device=trajectories.device)
-        
-        # 2. Obstacle energy (differentiable)
-        obstacle_energy = self._compute_obstacle_energy_differentiable(trajectories, context)
-        
-        # 3. Track boundary energy (differentiable)  
-        track_energy = self._compute_track_energy_differentiable(trajectories)
-        
-        # 4. Smoothness energy (differentiable)
+
+        # --- 1. Normalized timestep in [0, 1] ---
+        denom = max(num_steps - 1, 1)
+        t_norm = torch.full(
+            (batch_size,),
+            float(step) / denom,
+            device=trajectories.device
+        )
+
+        # --- 2. Learned model energy ---
+        model_energy = self.model(trajectories, t_norm, context)
+
+        # --- 3. Analytic energies ---
+        obstacle_energy   = self._compute_obstacle_energy_differentiable(trajectories, context)
+        track_energy      = self._compute_track_energy_differentiable(trajectories)
         smoothness_energy = self._compute_smoothness_energy_differentiable(trajectories)
-        
-        # Compose energies (same weights as paper)
-        total_energy = (model_energy + 
-                    8.0 * obstacle_energy + 
-                    2.0 * track_energy + 
-                    1.0 * smoothness_energy)
-        
-        return total_energy
+
+        # --- 4. Compose weights (same as paper & README) ---
+        total_energy = (
+            model_energy
+            + 8.0 * obstacle_energy
+            + 2.0 * track_energy
+            + 1.0 * smoothness_energy
+        )
+
+        # Return ALL pieces so sampler can log them
+        return total_energy, model_energy, obstacle_energy, track_energy, smoothness_energy
 
 
     def _compute_obstacle_energy_differentiable(self, trajectories, context):
-        """Differentiable obstacle avoidance energy."""
+        """Differentiable obstacle avoidance energy (stable squared hinge penalty)."""
         
         batch_size = trajectories.shape[0]
         device = trajectories.device
@@ -273,26 +286,26 @@ class PotentialBasedTrainer:
                 if mask[j]:
                     obs_pos = obs[j, :2]  # [2]
                     obs_radius = obs[j, 2]
-                    safety_margin = 2.5
+                    safety_margin = 1
                     
                     # Distance from each trajectory point to obstacle center
                     dists = torch.norm(traj - obs_pos, dim=1)  # [seq_len]
                     
-                    # Barrier function energy (exponential repulsion)
+                    # Barrier distance: positive when inside safety zone
                     barrier_dist = obs_radius + safety_margin
-                    violations = barrier_dist - dists
+                    violations = barrier_dist - dists  # positive if inside
                     
-                    # Only penalize points inside safety zone
-                    mask_inside = violations > 0
-                    if mask_inside.any():
-                        energy = torch.sum(torch.exp(violations[mask_inside]))
+                    # Use stable squared hinge: relu(violations)^2 (avoids exp explosion)
+                    inside = F.relu(violations)
+                    if inside.numel() > 0:
+                        energy = torch.sum(inside**2)
                         obstacle_energy[i] += energy
         
         return obstacle_energy
 
 
     def _compute_track_energy_differentiable(self, trajectories):
-        """Differentiable track boundary energy."""
+        """Differentiable track boundary energy (squared hinge penalties)."""
         
         batch_size = trajectories.shape[0]
         device = trajectories.device
@@ -309,17 +322,17 @@ class PotentialBasedTrainer:
             traj = trajectories[i]  # [seq_len, 2]
             x, y = traj[:, 0], traj[:, 1]
             
-            # Outer boundary violations (ellipse equation)
+            # Outer boundary violations (ellipse equation): positive means outside
             outer_violation = (x / track_outer_x)**2 + (y / track_outer_y)**2 - 1.0
-            outer_mask = outer_violation > 0
-            if outer_mask.any():
-                track_energy[i] += torch.sum(torch.exp(outer_violation[outer_mask] * 10.0))
+            outer_pen = F.relu(outer_violation)
+            if outer_pen.numel() > 0:
+                track_energy[i] += torch.sum(outer_pen**2)
             
-            # Inner boundary violations
+            # Inner boundary violations: positive means inside forbidden inner ellipse
             inner_violation = 1.0 - ((x / track_inner_x)**2 + (y / track_inner_y)**2)
-            inner_mask = inner_violation > 0
-            if inner_mask.any():
-                track_energy[i] += torch.sum(torch.exp(inner_violation[inner_mask] * 10.0))
+            inner_pen = F.relu(inner_violation)
+            if inner_pen.numel() > 0:
+                track_energy[i] += torch.sum(inner_pen**2)
         
         return track_energy
 
@@ -337,11 +350,18 @@ class PotentialBasedTrainer:
             
             # Velocity and acceleration
             velocities = traj[1:] - traj[:-1]  # [seq_len-1, 2]
+            if velocities.shape[0] < 2:
+                smoothness_energy[i] = 0.0
+                continue
+            
             accelerations = velocities[1:] - velocities[:-1]  # [seq_len-2, 2]
             
             # L2 norm of accelerations (curvature penalty)
-            acc_norms = torch.norm(accelerations, dim=1)  # [seq_len-2]
-            smoothness_energy[i] = torch.mean(acc_norms**2)
+            if accelerations.shape[0] == 0:
+                smoothness_energy[i] = 0.0
+            else:
+                acc_norms = torch.norm(accelerations, dim=1)  # [seq_len-2]
+                smoothness_energy[i] = torch.mean(acc_norms**2)
         
         return smoothness_energy
     

@@ -296,14 +296,17 @@ def evaluate_model_simple(model, device, epoch):
     # 1. Smoothness check
     velocities = test_traj[1:] - test_traj[:-1]
     accelerations = velocities[1:] - velocities[:-1]
-    avg_acceleration = np.mean(np.linalg.norm(accelerations, axis=1))
+    if accelerations.size == 0:
+        avg_acceleration = 0.0
+    else:
+        avg_acceleration = np.mean(np.linalg.norm(accelerations, axis=1))
     
     # 2. Obstacle clearance check - should now be POSITIVE
     min_clearance = float('inf')
     for obs_x, obs_y, obs_r in test_obstacles:
         # Distance from trajectory to obstacle CENTER
         distances = np.sqrt((test_traj[:, 0] - obs_x)**2 + (test_traj[:, 1] - obs_y)**2)
-        # Clearance = distance to obstacle EDGE (center distance minus radius)
+        # Clearance = distance to obstacle Edge (center distance minus radius)
         clearance = np.min(distances) - obs_r
         min_clearance = min(min_clearance, clearance)
     
@@ -330,7 +333,8 @@ def evaluate_model_simple(model, device, epoch):
     # 4. Simple energy evaluation
     with torch.no_grad():
         test_tensor = torch.tensor([test_traj], dtype=torch.float32, device=device)
-        test_timestep = torch.tensor([50], device=device)
+        # Normalize to [0,1] to match model expectation (scheduler.num_timesteps==100)
+        test_timestep = torch.tensor([50.0 / 99.0], dtype=torch.float32, device=device)
         
         test_context = {
             'start_states': torch.tensor([[test_traj[0]]], device=device),
@@ -340,7 +344,7 @@ def evaluate_model_simple(model, device, epoch):
         try:
             model_energy = model(test_tensor, test_timestep, test_context)
             energy_value = model_energy.item()
-        except:
+        except Exception:
             energy_value = 1.0
     
     # Compute derived metrics
@@ -414,7 +418,7 @@ def simple_trajectory_test(trainer, device, num_steps=20):
             # Analyze the trajectory
             velocities = trajectory[1:] - trajectory[:-1]
             accelerations = velocities[1:] - velocities[:-1]
-            smoothness = np.mean(np.linalg.norm(accelerations, axis=1))
+            smoothness = np.mean(np.linalg.norm(accelerations, axis=1)) if accelerations.size > 0 else 0.0
             
             # Check obstacle clearance
             obs_pos = test_obstacles[0, 0, :2].cpu().numpy()
