@@ -27,5 +27,61 @@ class SimConfig:
     # Essential for potential diffusion
     trajectory_length: int = 500
     state_dim: int = 2
+    
+    # Training data generation parameters
+    obstacle_safety_margin: float = 0.8
+    obstacle_blend_factor: float = 0.5
+    obstacle_size_min_ratio: float = 0.20
+    obstacle_size_max_ratio: float = 0.40
+    min_track_clearance: float = 1.5
+    min_obstacle_angular_separation: float = 40.0  # degrees
+    
+    # Inference parameters
+    inference_safety_margin: float = 0.8
+    inference_blend_factor: float = 0.5
+    
+    # Energy composition weights
+    weight_model_energy: float = 1.0
+    weight_obstacle_energy: float = 8.0
+    weight_track_energy: float = 2.0
+    weight_smoothness_energy: float = 1.0
+    
+    # Diffusion sampling parameters
+    diffusion_step_size: float = 0.02
+    diffusion_noise_scale: float = 0.01
+    
+    # Obstacle generation parameters
+    obstacle_min_radius: float = 0.8
+    obstacle_max_radius: float = 1.3
+    obstacle_radial_offset_range: float = 1.5
+    
+    # Derived properties
+    @property
+    def racing_radius_x(self) -> float:
+        return self.track_scale_x * self.mid_track_ratio
+    
+    @property
+    def racing_radius_y(self) -> float:
+        return self.track_scale_y * self.mid_track_ratio
+    
+    @property
+    def outer_boundary_x(self) -> float:
+        return self.track_scale_x * self.wall_outer_ratio
+    
+    @property
+    def outer_boundary_y(self) -> float:
+        return self.track_scale_y * self.wall_outer_ratio
+    
+    @property
+    def inner_boundary_x(self) -> float:
+        return self.track_scale_x * self.wall_inner_ratio
+    
+    @property
+    def inner_boundary_y(self) -> float:
+        return self.track_scale_y * self.wall_inner_ratio
+    
+    @property
+    def track_width(self) -> float:
+        return self.outer_boundary_x - self.inner_boundary_x
 
 cfg = SimConfig()
