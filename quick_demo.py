@@ -261,7 +261,7 @@ def quick_train_and_test():
                 ax.add_patch(circle)
                 
                 # Avoidance zone (safety_margin = 2.5)
-                effective_radius = obs[2] + 2.5
+                effective_radius = obs[2] + 1
                 avoidance_circle = plt.Circle((obs[0], obs[1]), effective_radius, 
                                             color='red', alpha=0.2, fill=False,
                                             linestyle='--', linewidth=1, zorder=7,
