@@ -195,6 +195,14 @@ class PotentialBasedDiffusionModel(nn.Module):
         self.start_embed = nn.Linear(state_dim, hidden_dim)
         self.goal_embed = nn.Linear(state_dim, hidden_dim)
         
+        # Self-attention over trajectory
+        self.transformer_layer = nn.TransformerEncoderLayer(
+            d_model=hidden_dim,
+            nhead=4,          # must divide hidden_dim (128 / 4 = 32 ✓)
+            dropout=0.1,
+            batch_first=True  # keeps [B, T, C] shape
+        )
+
         self.layers = nn.ModuleList([
             nn.Sequential(
                 nn.LayerNorm(hidden_dim),
@@ -230,6 +238,9 @@ class PotentialBasedDiffusionModel(nn.Module):
                 goal_feat = self.goal_embed(context['goal_states'])
                 h[:, -1] = h[:, -1] + goal_feat.squeeze(1) if goal_feat.ndim == 3 else h[:, -1] + goal_feat
         
+        # Self-attention over the whole trajectory
+        h = self.transformer_layer(h)
+
         for layer in self.layers:
             h = h + layer(h)
         
@@ -319,17 +330,14 @@ class PotentialBasedTrainer:
                 )[0]
 
                 if step in (0, num_steps//2, num_steps-1):
-                    try:
-                        print(
-                            f"[STEP {step}] "
-                            f"E_model={model_energy.mean().item():.3f} | "
-                            f"E_obs={obstacle_energy.mean().item():.3f} | "
-                            f"E_track={track_energy.mean().item():.3f} | "
-                            f"E_smooth={smoothness_energy.mean().item():.3f} | "
-                            f"|grad|={energy_grad.norm().item():.3f}"
-                        )
-                    except Exception:
-                        pass
+                    print(
+                        f"[STEP {step}] "
+                        f"E_model={model_energy.mean().item():.3f} | "
+                        f"E_obs={obstacle_energy.mean().item():.3f} | "
+                        f"E_track={track_energy.mean().item():.3f} | "
+                        f"E_smooth={smoothness_energy.mean().item():.3f} | "
+                        f"|grad|={energy_grad.norm().item():.3f}"
+                    )
 
                 denom = max(num_steps - 1, 1)
                 step_size = cfg.diffusion_step_size * (1.0 - (step / denom))

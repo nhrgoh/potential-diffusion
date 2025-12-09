@@ -4,6 +4,10 @@ Training Script for Potential Based Diffusion Racing Model
 """
 
 import torch
+# Disable efficient attention to allow double backward pass
+torch.backends.cuda.enable_flash_sdp(False)
+torch.backends.cuda.enable_mem_efficient_sdp(False)
+torch.backends.cuda.enable_math_sdp(True)
 import torch.optim as optim
 import numpy as np
 import matplotlib.pyplot as plt
