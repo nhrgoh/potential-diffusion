@@ -214,11 +214,17 @@ class PotentialBasedDiffusionModel(nn.Module):
             for _ in range(num_layers)
         ])
         
-        self.energy_head = nn.Sequential(
-            nn.LayerNorm(hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, 1)
-        )
+        # self.energy_head = nn.Sequential(
+        #     nn.LayerNorm(hidden_dim),
+        #     nn.SiLU(),
+        #     nn.Linear(hidden_dim, 1)
+        # )
+        #new change:
+        self.vector_head = nn.Sequential(
+             nn.LayerNorm(hidden_dim),
+             nn.SiLU(),
+             nn.Linear(hidden_dim, state_dim)  # Vector output: [B, T, D]
+             )
         
     def forward(self, trajectories, timesteps, context=None):
         B, T, D = trajectories.shape
@@ -243,13 +249,20 @@ class PotentialBasedDiffusionModel(nn.Module):
 
         for layer in self.layers:
             h = h + layer(h)
-        
-        energies = self.energy_head(h)
-        total_energy = energies.sum(dim=1).squeeze(-1)
-        
-        return total_energy
 
+        f_theta = self.vector_head(h)      # [B, T, D]
+        return f_theta
+        
+        # energies = self.energy_head(h)
+        # total_energy = energies.sum(dim=1).squeeze(-1)        
+        # return total_energy
 
+        #nithish change:
+        #f_theta = self.vector_head(h)  # [B, T, D]
+        #f_theta = self.vector_head(h)
+        #total_energy = 0.5 * torch.sum(f_theta**2, dim=[1, 2])
+        #return f_theta # [B, T, D]
+    
 class PotentialScheduler:
     """Simple diffusion scheduler for potential-based optimization."""
     
@@ -286,23 +299,43 @@ class PotentialBasedTrainer:
         noise = torch.randn_like(clean_trajectories)
         
         noisy_trajectories = self.scheduler.add_noise(clean_trajectories, noise, timesteps)
+        #new
         noisy_trajectories.requires_grad_(True)
-        
         t_norm = timesteps.float() / max(self.scheduler.num_timesteps - 1, 1)
-
-        energy = self.model(noisy_trajectories, t_norm, context)
-        
+        f_theta = self.model(noisy_trajectories, t_norm, context)   # [B, T, D]
+        energy = 0.5 * torch.sum(f_theta**2, dim=[1, 2])            # [B]
         energy_grad = torch.autograd.grad(
             outputs=energy.sum(),
             inputs=noisy_trajectories,
             create_graph=True,
             retain_graph=True
         )[0]
-        
+
         loss = F.mse_loss(energy_grad, noise)
-        
         return loss
-    
+        # noisy_trajectories.requires_grad_(True)
+        
+        # t_norm = timesteps.float() / max(self.scheduler.num_timesteps - 1, 1)
+
+        # energy = self.model(noisy_trajectories, t_norm, context)
+        
+        # energy_grad = torch.autograd.grad(
+        #     outputs=energy.sum(),
+        #     inputs=noisy_trajectories,
+        #     create_graph=True,
+        #     retain_graph=True
+        # )[0]
+        
+        # loss = F.mse_loss(energy_grad, noise)
+        
+        # return loss
+        #f_theta = self.model(noisy_trajectories, timesteps, context) # f_theta is [B, T, D]
+
+# Loss: f_theta (learned gradient) should equal the noise (epsilon)
+# L = ||f_theta - epsilon||^2 (Equation 4 in the paper)
+        #loss = F.mse_loss(f_theta, noise)
+
+        #return loss
     def sample_with_potential_optimization(self, num_samples, context, num_steps=50):
         self.model.eval()
 
@@ -362,8 +395,12 @@ class PotentialBasedTrainer:
             float(step) / denom,
             device=trajectories.device
         )
+        #new change:
+        f_theta = self.model(trajectories, t_norm, context)       # [B, T, D]
+        model_energy = 0.5 * torch.sum(f_theta**2, dim=[1, 2])    # [B]
 
-        model_energy = self.model(trajectories, t_norm, context)
+
+        #model_energy = self.model(trajectories, t_norm, context)
         obstacle_energy = self._compute_obstacle_energy_differentiable(trajectories, context)
         track_energy = self._compute_track_energy_differentiable(trajectories)
         smoothness_energy = self._compute_smoothness_energy_differentiable(trajectories)
