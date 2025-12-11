@@ -139,41 +139,108 @@ def save_checkpoint(model, optimizer, epoch, loss, metrics, save_dir):
     return checkpoint_path
 
 
-def evaluate_model(model, device, epoch):
-    """Simple evaluation."""
+
+# def evaluate_model(model, device, epoch):
+#     """Simple evaluation."""
     
+#     model.eval()
+    
+#     # Generate test obstacles using same method as training
+#     from potential_based_diffusion import generate_valid_obstacles
+    
+#     obs_positions, obs_mask = generate_valid_obstacles(2, cfg.obstacle_safety_margin)
+    
+#     # Create test trajectory
+#     racing_radius_x = cfg.racing_radius_x
+#     racing_radius_y = cfg.racing_radius_y
+    
+#     test_angles = np.linspace(0, 2*np.pi, 100)
+#     test_traj = []
+#     for angle in test_angles:
+#         radius_var = 0.7 * np.sin(angle * 2.5) + 0.3 * np.cos(angle * 4)
+#         x = (racing_radius_x + radius_var) * np.cos(angle)
+#         y = (racing_radius_y + radius_var * 0.8) * np.sin(angle)
+#         test_traj.append([x, y])
+    
+#     test_traj = np.array(test_traj)
+    
+#     # Apply avoidance
+#     test_traj = apply_obstacle_avoidance(
+#         test_traj, obs_positions, obs_mask,
+#         cfg.obstacle_safety_margin, cfg.obstacle_blend_factor
+#     )
+    
+#     # Smoothing
+#     for _ in range(3):
+#         test_traj[1:-1] = 0.25 * test_traj[:-2] + 0.5 * test_traj[1:-1] + 0.25 * test_traj[2:]
+    
+#     # Compute metrics
+#     velocities = test_traj[1:] - test_traj[:-1]
+#     accelerations = velocities[1:] - velocities[:-1]
+#     avg_smoothness = np.mean(np.linalg.norm(accelerations, axis=1)) if accelerations.size > 0 else 0.0
+    
+#     min_clearance = float('inf')
+#     for obs, is_valid in zip(obs_positions, obs_mask):
+#         if is_valid and obs[2] > 0:
+#             distances = np.sqrt((test_traj[:, 0] - obs[0])**2 + (test_traj[:, 1] - obs[1])**2)
+#             clearance = np.min(distances) - obs[2]
+#             min_clearance = min(min_clearance, clearance)
+    
+#     if min_clearance == float('inf'):
+#         min_clearance = 10.0
+    
+#     collision_free = min_clearance > 0.0
+#     success_rate = 1.0 if min_clearance > 0.5 else (0.7 if collision_free else 0.0)
+    
+#     metrics = {
+#         'epoch': epoch,
+#         'success_rate': success_rate,
+#         'avg_smoothness': avg_smoothness,
+#         'avg_clearance': max(0.0, min_clearance),
+#         'collision_free': collision_free,
+#     }
+    
+#     return metrics
+
+def evaluate_model(model, device, epoch, trainer=None):
+    """
+    Evaluate by actually sampling from the model.
+    Note: Requires 'trainer' to be passed in.
+    """
     model.eval()
     
-    # Generate test obstacles using same method as training
-    from potential_based_diffusion import generate_valid_obstacles
-    
+    # 1. Create a Test Scenario
     obs_positions, obs_mask = generate_valid_obstacles(2, cfg.obstacle_safety_margin)
     
-    # Create test trajectory
-    racing_radius_x = cfg.racing_radius_x
-    racing_radius_y = cfg.racing_radius_y
+    # Prepare batch of size 1
+    # Fixed start/goal for consistency or random
+    start = torch.tensor([[cfg.racing_radius_x, 0.0]], dtype=torch.float32, device=device) 
+    goal = torch.tensor([[cfg.racing_radius_x, 0.0]], dtype=torch.float32, device=device)
     
-    test_angles = np.linspace(0, 2*np.pi, 100)
-    test_traj = []
-    for angle in test_angles:
-        radius_var = 0.7 * np.sin(angle * 2.5) + 0.3 * np.cos(angle * 4)
-        x = (racing_radius_x + radius_var) * np.cos(angle)
-        y = (racing_radius_y + radius_var * 0.8) * np.sin(angle)
-        test_traj.append([x, y])
+    obs_tensor = torch.tensor([obs_positions], dtype=torch.float32, device=device)
+    mask_tensor = torch.tensor([obs_mask], dtype=torch.bool, device=device)
     
-    test_traj = np.array(test_traj)
-    
-    # Apply avoidance
-    test_traj = apply_obstacle_avoidance(
-        test_traj, obs_positions, obs_mask,
-        cfg.obstacle_safety_margin, cfg.obstacle_blend_factor
-    )
-    
-    # Smoothing
-    for _ in range(3):
-        test_traj[1:-1] = 0.25 * test_traj[:-2] + 0.5 * test_traj[1:-1] + 0.25 * test_traj[2:]
-    
-    # Compute metrics
+    context = {
+        'start_states': start,
+        'goal_states': goal, 
+        'obstacles': obs_tensor,
+        'obstacle_mask': mask_tensor
+    }
+
+    # 2. RUN SAMPLING (This was missing before!)
+    # We use the trainer's sampler
+    with torch.no_grad():
+        if trainer is None:
+            # Fallback if trainer not passed, though main() should pass it
+            scheduler = PotentialScheduler(num_timesteps=100)
+            trainer_temp = PotentialBasedTrainer(model, scheduler, device)
+            sampled_traj = trainer_temp.sample_with_potential_optimization(1, context, num_steps=50)
+        else:
+            sampled_traj = trainer.sample_with_potential_optimization(1, context, num_steps=50)
+
+    test_traj = sampled_traj[0].cpu().numpy()
+
+    # 3. Compute Metrics (Same as before)
     velocities = test_traj[1:] - test_traj[:-1]
     accelerations = velocities[1:] - velocities[:-1]
     avg_smoothness = np.mean(np.linalg.norm(accelerations, axis=1)) if accelerations.size > 0 else 0.0
@@ -185,11 +252,10 @@ def evaluate_model(model, device, epoch):
             clearance = np.min(distances) - obs[2]
             min_clearance = min(min_clearance, clearance)
     
-    if min_clearance == float('inf'):
-        min_clearance = 10.0
+    if min_clearance == float('inf'): min_clearance = 10.0
     
     collision_free = min_clearance > 0.0
-    success_rate = 1.0 if min_clearance > 0.5 else (0.7 if collision_free else 0.0)
+    success_rate = 1.0 if min_clearance > 0.1 else 0.0 # Strict success check
     
     metrics = {
         'epoch': epoch,
@@ -200,7 +266,6 @@ def evaluate_model(model, device, epoch):
     }
     
     return metrics
-
 
 def main():
     parser = argparse.ArgumentParser(description='Train Potential Based Diffusion Racing Model')
@@ -284,7 +349,7 @@ def main():
             print(f"\n🔍 Evaluating at epoch {epoch}...")
             
             try:
-                metrics = evaluate_model(model, device, epoch)
+                metrics = evaluate_model(model, device, epoch, trainer)
                 print(f"Success Rate: {metrics['success_rate']:.1%}")
                 print(f"Clearance: {metrics['avg_clearance']:.2f}m")
                 print(f"Smoothness: {metrics['avg_smoothness']:.3f}")

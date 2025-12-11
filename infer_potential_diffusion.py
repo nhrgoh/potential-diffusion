@@ -9,6 +9,7 @@ import matplotlib.pyplot as plt
 import argparse
 import os
 import random
+import datetime
 
 from potential_based_diffusion import (
     PotentialBasedDiffusionModel, 
@@ -220,8 +221,12 @@ def visualize_result(trajectory, start, goal, obstacles, obstacle_mask, save_pat
                 f'Status: {"SUCCESS" if analysis["success"] else "COLLISION"}')
     
     if save_path:
-        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"results/generated_path_{timestamp}.png"
+        plt.savefig(filename)
+        print(f"[INFO] Saved figure: {filename}")
         print(f"📊 Visualization saved: {save_path}")
+    
     
     plt.close()
 

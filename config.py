@@ -42,8 +42,8 @@ class SimConfig:
     
     # Energy composition weights
     weight_model_energy: float = 1.0
-    weight_obstacle_energy: float = 8.0
-    weight_track_energy: float = 2.0
+    weight_obstacle_energy: float = 100.0
+    weight_track_energy: float = 20.0
     weight_smoothness_energy: float = 1.0
     
     # Diffusion sampling parameters
@@ -54,6 +54,9 @@ class SimConfig:
     obstacle_min_radius: float = 0.8
     obstacle_max_radius: float = 1.3
     obstacle_radial_offset_range: float = 1.5
+
+    #moving obstacles
+    moving_obstacle_omega = 0.01
     
     # Derived properties
     @property

@@ -172,9 +172,100 @@ def apply_obstacle_avoidance(points: np.ndarray,
 # Model Definition
 # =============================================================================
 
+# class PotentialBasedDiffusionModel(nn.Module):
+#     """
+#     Potential Based Diffusion Motion Planning model.
+#     """    
+#     def __init__(self, trajectory_length=500, state_dim=2, hidden_dim=128, num_layers=4):
+#         super().__init__()
+        
+#         self.trajectory_length = trajectory_length
+#         self.state_dim = state_dim
+#         self.hidden_dim = hidden_dim
+        
+#         self.time_embed = nn.Sequential(
+#             nn.Linear(1, hidden_dim//4),
+#             nn.SiLU(),
+#             nn.Linear(hidden_dim//4, hidden_dim),
+#         )
+        
+#         self.input_proj = nn.Linear(state_dim, hidden_dim)
+#         self.pos_embed = nn.Parameter(torch.randn(trajectory_length, hidden_dim) * 0.02)
+#         self.start_embed = nn.Linear(state_dim, hidden_dim)
+#         self.goal_embed = nn.Linear(state_dim, hidden_dim)
+        
+#         # Self-attention over trajectory
+#         self.transformer_layer = nn.TransformerEncoderLayer(
+#             d_model=hidden_dim,
+#             nhead=4,          # must divide hidden_dim (128 / 4 = 32 ✓)
+#             dropout=0.1,
+#             batch_first=True  # keeps [B, T, C] shape
+#         )
+
+#         self.layers = nn.ModuleList([
+#             nn.Sequential(
+#                 nn.LayerNorm(hidden_dim),
+#                 nn.Linear(hidden_dim, hidden_dim * 2),
+#                 nn.SiLU(),
+#                 nn.Linear(hidden_dim * 2, hidden_dim),
+#                 nn.Dropout(0.1)
+#             )
+#             for _ in range(num_layers)
+#         ])
+        
+#         # self.energy_head = nn.Sequential(
+#         #     nn.LayerNorm(hidden_dim),
+#         #     nn.SiLU(),
+#         #     nn.Linear(hidden_dim, 1)
+#         # )
+#         #new change:
+#         self.vector_head = nn.Sequential(
+#              nn.LayerNorm(hidden_dim),
+#              nn.SiLU(),
+#              nn.Linear(hidden_dim, state_dim)  # Vector output: [B, T, D]
+#              )
+        
+#     def forward(self, trajectories, timesteps, context=None):
+#         B, T, D = trajectories.shape
+        
+#         t_emb = self.time_embed(timesteps.float().unsqueeze(-1))
+        
+#         h = self.input_proj(trajectories)
+#         h = h + self.pos_embed[:T].unsqueeze(0)
+#         h = h + t_emb.unsqueeze(1)
+        
+#         if context is not None:
+#             if 'start_states' in context:
+#                 start_feat = self.start_embed(context['start_states'])
+#                 h[:, 0] = h[:, 0] + start_feat.squeeze(1) if start_feat.ndim == 3 else h[:,0] + start_feat
+                                
+#             if 'goal_states' in context:
+#                 goal_feat = self.goal_embed(context['goal_states'])
+#                 h[:, -1] = h[:, -1] + goal_feat.squeeze(1) if goal_feat.ndim == 3 else h[:, -1] + goal_feat
+        
+#         # Self-attention over the whole trajectory
+#         h = self.transformer_layer(h)
+
+#         for layer in self.layers:
+#             h = h + layer(h)
+
+#         f_theta = self.vector_head(h)      # [B, T, D]
+#         return f_theta
+        
+#         # energies = self.energy_head(h)
+#         # total_energy = energies.sum(dim=1).squeeze(-1)        
+#         # return total_energy
+
+#         #nithish change:
+#         #f_theta = self.vector_head(h)  # [B, T, D]
+#         #f_theta = self.vector_head(h)
+#         #total_energy = 0.5 * torch.sum(f_theta**2, dim=[1, 2])
+#         #return f_theta # [B, T, D]
+    
 class PotentialBasedDiffusionModel(nn.Module):
     """
     Potential Based Diffusion Motion Planning model.
+    Updated to actually encode and attend to obstacles.
     """
     
     def __init__(self, trajectory_length=500, state_dim=2, hidden_dim=128, num_layers=4):
@@ -184,71 +275,113 @@ class PotentialBasedDiffusionModel(nn.Module):
         self.state_dim = state_dim
         self.hidden_dim = hidden_dim
         
+        # 1. Time Embedding
         self.time_embed = nn.Sequential(
             nn.Linear(1, hidden_dim//4),
             nn.SiLU(),
             nn.Linear(hidden_dim//4, hidden_dim),
         )
         
+        # 2. Trajectory Input Projection
         self.input_proj = nn.Linear(state_dim, hidden_dim)
         self.pos_embed = nn.Parameter(torch.randn(trajectory_length, hidden_dim) * 0.02)
+        
+        # 3. Conditioning Encoders
         self.start_embed = nn.Linear(state_dim, hidden_dim)
         self.goal_embed = nn.Linear(state_dim, hidden_dim)
         
-        # Self-attention over trajectory
+        # NEW: Obstacle Encoder (x, y, radius) -> hidden_dim
+        self.obstacle_embed = nn.Sequential(
+            nn.Linear(3, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim)
+        )
+        
+        # 4. Transformer Backbone
+        # efficient attention is disabled in main, so this is safe
         self.transformer_layer = nn.TransformerEncoderLayer(
             d_model=hidden_dim,
-            nhead=4,          # must divide hidden_dim (128 / 4 = 32 ✓)
+            nhead=4,
+            dim_feedforward=hidden_dim*4,
             dropout=0.1,
-            batch_first=True  # keeps [B, T, C] shape
+            activation='gelu',
+            batch_first=True,
+            norm_first=True 
         )
 
         self.layers = nn.ModuleList([
-            nn.Sequential(
-                nn.LayerNorm(hidden_dim),
-                nn.Linear(hidden_dim, hidden_dim * 2),
-                nn.SiLU(),
-                nn.Linear(hidden_dim * 2, hidden_dim),
-                nn.Dropout(0.1)
+            nn.TransformerEncoderLayer(
+                d_model=hidden_dim,
+                nhead=4,
+                dim_feedforward=hidden_dim*4,
+                dropout=0.1,
+                activation='gelu',
+                batch_first=True,
+                norm_first=True
             )
             for _ in range(num_layers)
         ])
         
-        self.energy_head = nn.Sequential(
-            nn.LayerNorm(hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, 1)
+        # 5. Output Head (predicts gradient/score)
+        self.vector_head = nn.Sequential(
+             nn.LayerNorm(hidden_dim),
+             nn.SiLU(),
+             nn.Linear(hidden_dim, state_dim)
         )
         
     def forward(self, trajectories, timesteps, context=None):
         B, T, D = trajectories.shape
         
-        t_emb = self.time_embed(timesteps.float().unsqueeze(-1))
+        # A. Embed Time
+        t_emb = self.time_embed(timesteps.float().unsqueeze(-1)) # [B, H]
         
-        h = self.input_proj(trajectories)
+        # B. Embed Trajectory
+        h = self.input_proj(trajectories) # [B, T, H]
         h = h + self.pos_embed[:T].unsqueeze(0)
+        
+        # C. Inject Global Conditioning (Time + Start + Goal)
+        # We add time to every token
         h = h + t_emb.unsqueeze(1)
         
         if context is not None:
+            # Inject Start/Goal info directly into the trajectory tokens
             if 'start_states' in context:
-                start_feat = self.start_embed(context['start_states'])
-                h[:, 0] = h[:, 0] + start_feat.squeeze(1) if start_feat.ndim == 3 else h[:,0] + start_feat
+                start_feat = self.start_embed(context['start_states']) # [B, H]
+                # Add to first token strongly
+                h[:, 0] = h[:, 0] + start_feat
                                 
             if 'goal_states' in context:
-                goal_feat = self.goal_embed(context['goal_states'])
-                h[:, -1] = h[:, -1] + goal_feat.squeeze(1) if goal_feat.ndim == 3 else h[:, -1] + goal_feat
-        
-        # Self-attention over the whole trajectory
-        h = self.transformer_layer(h)
+                goal_feat = self.goal_embed(context['goal_states']) # [B, H]
+                # Add to last token strongly
+                h[:, -1] = h[:, -1] + goal_feat
 
+            # NEW: Inject Obstacles via Concatenation (simplest for Transformer)
+            # We append obstacles as new tokens at the end of the sequence
+            if 'obstacles' in context and 'obstacle_mask' in context:
+                obs = context['obstacles'] # [B, N, 3]
+                mask = context['obstacle_mask'] # [B, N]
+                
+                # Encode obstacles
+                obs_emb = self.obstacle_embed(obs) # [B, N, H]
+                
+                # Zero out invalid obstacles
+                mask_expanded = mask.unsqueeze(-1).expand_as(obs_emb)
+                obs_emb = obs_emb * mask_expanded.float()
+                
+                # Concatenate to sequence: [B, T + N, H]
+                h = torch.cat([h, obs_emb], dim=1)
+
+        # D. Run Transformer
+        # Note: We let the trajectory tokens attend to obstacle tokens
+        h_full = h
         for layer in self.layers:
-            h = h + layer(h)
-        
-        energies = self.energy_head(h)
-        total_energy = energies.sum(dim=1).squeeze(-1)
-        
-        return total_energy
+            h_full = layer(h_full)
 
+        # E. Slice back to original trajectory length (ignore obstacle tokens in output)
+        h_traj = h_full[:, :T, :]
+
+        f_theta = self.vector_head(h_traj) # [B, T, D]
+        return f_theta
 
 class PotentialScheduler:
     """Simple diffusion scheduler for potential-based optimization."""
@@ -286,72 +419,108 @@ class PotentialBasedTrainer:
         noise = torch.randn_like(clean_trajectories)
         
         noisy_trajectories = self.scheduler.add_noise(clean_trajectories, noise, timesteps)
+        #new
         noisy_trajectories.requires_grad_(True)
-        
         t_norm = timesteps.float() / max(self.scheduler.num_timesteps - 1, 1)
-
-        energy = self.model(noisy_trajectories, t_norm, context)
-        
+        f_theta = self.model(noisy_trajectories, t_norm, context)   # [B, T, D]
+        energy = 0.5 * torch.sum(f_theta**2, dim=[1, 2])            # [B]
         energy_grad = torch.autograd.grad(
             outputs=energy.sum(),
             inputs=noisy_trajectories,
             create_graph=True,
             retain_graph=True
         )[0]
-        
+
         loss = F.mse_loss(energy_grad, noise)
-        
         return loss
-    
+        # noisy_trajectories.requires_grad_(True)
+        
+        # t_norm = timesteps.float() / max(self.scheduler.num_timesteps - 1, 1)
+
+        # energy = self.model(noisy_trajectories, t_norm, context)
+        
+        # energy_grad = torch.autograd.grad(
+        #     outputs=energy.sum(),
+        #     inputs=noisy_trajectories,
+        #     create_graph=True,
+        #     retain_graph=True
+        # )[0]
+        
+        # loss = F.mse_loss(energy_grad, noise)
+        
+        # return loss
+        #f_theta = self.model(noisy_trajectories, timesteps, context) # f_theta is [B, T, D]
+
+# Loss: f_theta (learned gradient) should equal the noise (epsilon)
+# L = ||f_theta - epsilon||^2 (Equation 4 in the paper)
+        #loss = F.mse_loss(f_theta, noise)
+
+        #return loss
+    #newest change-uses a given path and then nudges it using the potential function
     def sample_with_potential_optimization(self, num_samples, context, num_steps=50):
+        """
+        Gradient-based sampler for the composed potential:
+        E_total = w_model * E_model + w_obs * E_obs + w_track * E_track + w_smooth * E_smooth.
+
+        Starts from a raceline-shaped initialization and takes noisy gradient steps.
+        This is much more stable for motion planning than starting from pure Gaussian noise.
+        """
         self.model.eval()
 
-        with torch.enable_grad():
-            q = self._initialize_racing_paths(num_samples, context)
+        # 1. Initialize near the raceline with small noise
+        q = self._initialize_racing_paths(num_samples, context)  # [B, T, 2]
+
+
+        # Step size and noise scale (you already have these in cfg)
+        step_size = cfg.diffusion_step_size
+        noise_scale = cfg.diffusion_noise_scale
+
+        print(f"[INFO] Running energy-based sampler ({num_steps} steps)...")
+
+        for k in range(num_steps):
+            # Always start each step with a fresh grad-tracked tensor
             q = q.detach().requires_grad_(True)
 
-            print(f"[INFO] Running diffusion sampler ({num_steps} steps)...")
+            # 2. Compute composed energy at this step
+            total_energy, model_energy, obstacle_energy, track_energy, smoothness_energy = \
+                self._compute_composed_energy_fixed(q, k, num_steps, context)
 
-            for step in range(num_steps):
-                (
-                    total_energy,
-                    model_energy,
-                    obstacle_energy,
-                    track_energy,
-                    smoothness_energy
-                ) = self._compute_composed_energy_fixed(q, step, num_steps, context)
+            # 3. Gradient of total energy w.r.t. trajectory
+            grad_q = torch.autograd.grad(
+                outputs=total_energy.sum(),
+                inputs=q,
+                create_graph=False,
+                retain_graph=False
+            )[0]
 
-                energy_grad = torch.autograd.grad(
-                    outputs=total_energy.sum(),
-                    inputs=q,
-                    create_graph=False,
-                    retain_graph=False,
-                    only_inputs=True
-                )[0]
+            # 4. Gradient descent step + small noise
+            q_next = q - step_size * grad_q
 
-                if step in (0, num_steps//2, num_steps-1):
-                    print(
-                        f"[STEP {step}] "
-                        f"E_model={model_energy.mean().item():.3f} | "
-                        f"E_obs={obstacle_energy.mean().item():.3f} | "
-                        f"E_track={track_energy.mean().item():.3f} | "
-                        f"E_smooth={smoothness_energy.mean().item():.3f} | "
-                        f"|grad|={energy_grad.norm().item():.3f}"
-                    )
+            if k < num_steps - 1:
+                z = torch.randn_like(q)
+                q_next = q_next + noise_scale * z
 
-                denom = max(num_steps - 1, 1)
-                step_size = cfg.diffusion_step_size * (1.0 - (step / denom))
-                noise_scale = cfg.diffusion_noise_scale * (1.0 - (step / denom))
-                noise = torch.randn_like(q) * noise_scale
+            # 5. Enforce hard constraints on start and goal
+            with torch.no_grad():
+                q_next[:, 0] = context['start_states']
+                q_next[:, -1] = context['goal_states']
 
-                with torch.no_grad():
-                    q_new = q - step_size * energy_grad + noise
-                    q_new[:, 0] = context['start_states']
-                    q_new[:, -1] = context['goal_states']
-                    q = q_new.detach().requires_grad_(True)
+            q = q_next
 
-            print("[INFO] Diffusion sampling complete.")
-            return q.detach()
+            if k % 10 == 0 or k == num_steps - 1:
+                print(
+                    f"[Step {k:02d}] "
+                    f"E_total={total_energy.mean().item():.4f}, "
+                    f"E_model={model_energy.mean().item():.4f}, "
+                    f"E_obs={obstacle_energy.mean().item():.4f}, "
+                    f"E_track={track_energy.mean().item():.4f}, "
+                    f"E_smooth={smoothness_energy.mean().item():.4f}"
+                )
+
+        print("[INFO] Energy-based sampling complete.")
+        return q.detach()
+
+
 
     def _compute_composed_energy_fixed(self, trajectories, step, num_steps, context):
         batch_size = trajectories.shape[0]
@@ -362,8 +531,12 @@ class PotentialBasedTrainer:
             float(step) / denom,
             device=trajectories.device
         )
+        #new change:
+        f_theta = self.model(trajectories, t_norm, context)       # [B, T, D]
+        model_energy = 0.5 * torch.sum(f_theta**2, dim=[1, 2])    # [B]
 
-        model_energy = self.model(trajectories, t_norm, context)
+
+        #model_energy = self.model(trajectories, t_norm, context)
         obstacle_energy = self._compute_obstacle_energy_differentiable(trajectories, context)
         track_energy = self._compute_track_energy_differentiable(trajectories)
         smoothness_energy = self._compute_smoothness_energy_differentiable(trajectories)
@@ -377,37 +550,85 @@ class PotentialBasedTrainer:
 
         return total_energy, model_energy, obstacle_energy, track_energy, smoothness_energy
 
+
+    #new static obstacles
     def _compute_obstacle_energy_differentiable(self, trajectories, context):
-        batch_size = trajectories.shape[0]
+        """
+        Static obstacle energy.
+
+        trajectories: [B, T, 2]
+        context['obstacles']: [B, N, 3]  (x, y, radius)
+        context['obstacle_mask']: [B, N]
+        """
+        batch_size, T, _ = trajectories.shape
         device = trajectories.device
-        
+
         obstacle_energy = torch.zeros(batch_size, device=device)
-        
-        obstacles = context['obstacles']
-        obstacle_mask = context['obstacle_mask']
-        
+
+        obstacles = context['obstacles']        # [B, N, 3]
+        obstacle_mask = context['obstacle_mask']  # [B, N]
+
+        safety_margin = cfg.inference_safety_margin
+
         for i in range(batch_size):
-            traj = trajectories[i]
-            obs = obstacles[i]
-            mask = obstacle_mask[i]
-            
-            for j in range(obs.shape[0]):
-                if mask[j]:
-                    obs_pos = obs[j, :2]
-                    obs_radius = obs[j, 2]
-                    safety_margin = cfg.inference_safety_margin
-                    
-                    dists = torch.norm(traj - obs_pos, dim=1)
-                    
-                    barrier_dist = obs_radius + safety_margin
-                    violations = barrier_dist - dists
-                    
-                    inside = F.relu(violations)
-                    if inside.numel() > 0:
-                        energy = torch.sum(inside**2)
-                        obstacle_energy[i] += energy
-        
+            traj = trajectories[i]   # [T, 2]
+            obs_i = obstacles[i]     # [N, 3]
+            mask_i = obstacle_mask[i]  # [N]
+
+            for j in range(obs_i.shape[0]):
+                if not mask_i[j]:
+                    continue
+
+                obs_pos = obs_i[j, :2]      # [2]
+                obs_radius = obs_i[j, 2]
+
+                if obs_radius <= 0:
+                    continue
+
+                # Distance from each point on the trajectory to this obstacle center
+                dists = torch.norm(traj - obs_pos, dim=1)  # [T]
+
+                # Quadratic barrier when inside (radius + safety_margin)
+                barrier_dist = obs_radius + safety_margin
+                violations = barrier_dist - dists          # positive = inside
+                inside = F.relu(violations)                # clamp negative to 0
+
+                if inside.numel() > 0:
+                    obstacle_energy[i] += torch.sum(inside ** 2)
         return obstacle_energy
+
+    #static obstacles
+    # def _compute_obstacle_energy_differentiable(self, trajectories, context):
+    #     batch_size = trajectories.shape[0]
+    #     device = trajectories.device
+        
+    #     obstacle_energy = torch.zeros(batch_size, device=device)
+        
+    #     obstacles = context['obstacles']
+    #     obstacle_mask = context['obstacle_mask']
+        
+    #     for i in range(batch_size):
+    #         traj = trajectories[i]
+    #         obs = obstacles[i]
+    #         mask = obstacle_mask[i]
+            
+    #         for j in range(obs.shape[0]):
+    #             if mask[j]:
+    #                 [j, :2]
+    #                 obs_radius = obs[j, 2]
+    #                 safety_margin = cfg.inference_safety_margin
+                    
+    #                 dists = torch.norm(traj - obs_pos, dim=1)
+                    
+    #                 barrier_dist = obs_radius + safety_margin
+    #                 violations = barrier_dist - dists
+                    
+    #                 inside = F.relu(violations)
+    #                 if inside.numel() > 0:
+    #                     energy = torch.sum(inside**2)
+    #                     obstacle_energy[i] += energy
+        
+    #     return obstacle_energy
 
     def _compute_track_energy_differentiable(self, trajectories):
         batch_size = trajectories.shape[0]
