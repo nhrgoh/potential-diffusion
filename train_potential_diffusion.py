@@ -64,24 +64,35 @@ def visualize_training_data(trajectories, starts, goals, obstacles, obstacle_mas
         ax.plot(start[0], start[1], 'go', markersize=8, label='Start', zorder=10)
         ax.plot(goal[0], goal[1], 'ro', markersize=8, label='Goal', zorder=10)
         
-        # Obstacles
+        # Obstacles (ellipses with orientation)
         obs = obstacles[i].cpu().numpy()
         mask = obstacle_mask[i].cpu().numpy()
-        
+
         for j, (obstacle, is_valid) in enumerate(zip(obs, mask)):
-            if is_valid and obstacle[2] > 0:
-                circle = plt.Circle((obstacle[0], obstacle[1]), obstacle[2], 
+            if is_valid and (obstacle[2] > 0 or obstacle[3] > 0):
+                obs_x, obs_y = obstacle[0], obstacle[1]
+                obs_major, obs_minor = obstacle[2], obstacle[3]
+                obs_orientation = obstacle[4] if len(obstacle) > 4 else 0.0
+
+                # Convert orientation from radians to degrees for matplotlib
+                angle_deg = np.degrees(obs_orientation)
+
+                # Draw ellipse (width=2*major, height=2*minor)
+                from matplotlib.patches import Ellipse
+                ellipse = Ellipse((obs_x, obs_y), 2*obs_major, 2*obs_minor, angle=angle_deg,
                                   color='orange', alpha=0.7, zorder=8,
                                   label='Obstacle' if j == 0 else "")
-                ax.add_patch(circle)
-                
-                safety_radius = obstacle[2] + cfg.obstacle_safety_margin
-                safety_circle = plt.Circle((obstacle[0], obstacle[1]), safety_radius,
+                ax.add_patch(ellipse)
+
+                # Safety ellipse
+                safety_major = obs_major + cfg.obstacle_safety_margin
+                safety_minor = obs_minor + cfg.obstacle_safety_margin
+                safety_ellipse = Ellipse((obs_x, obs_y), 2*safety_major, 2*safety_minor, angle=angle_deg,
                                          color='orange', alpha=0.2, fill=False,
                                          linestyle='--', linewidth=1, zorder=7)
-                ax.add_patch(safety_circle)
-                
-                ax.plot(obstacle[0], obstacle[1], 'kx', markersize=4, markeredgewidth=1.5)
+                ax.add_patch(safety_ellipse)
+
+                ax.plot(obs_x, obs_y, 'kx', markersize=4, markeredgewidth=1.5)
         
         ax.set_xlim(-27, 27)
         ax.set_ylim(-18, 18)
@@ -125,6 +136,9 @@ def save_checkpoint(model, optimizer, epoch, loss, metrics, save_dir):
             'obstacle_blend_factor': cfg.obstacle_blend_factor,
             'inference_safety_margin': cfg.inference_safety_margin,
             'inference_blend_factor': cfg.inference_blend_factor,
+            'obstacle_shape': cfg.obstacle_shape,
+            'obstacle_major_axis': cfg.obstacle_major_axis,
+            'obstacle_minor_axis': cfg.obstacle_minor_axis,
         },
         'timestamp': datetime.now().isoformat()
     }
@@ -206,57 +220,68 @@ def evaluate_model(model, device, epoch, trainer=None):
     """
     Evaluate by actually sampling from the model.
     Note: Requires 'trainer' to be passed in.
+    Note: Cannot use torch.no_grad() because sampling uses autograd for energy optimization.
     """
     model.eval()
-    
-    # 1. Create a Test Scenario
-    obs_positions, obs_mask = generate_valid_obstacles(2, cfg.obstacle_safety_margin)
-    
+
+    # 1. Create a Test Scenario with ellipse parameters
+    obs_positions, obs_mask = generate_valid_obstacles(
+        2, cfg.obstacle_safety_margin,
+        major_axis=cfg.obstacle_major_axis,
+        minor_axis=cfg.obstacle_minor_axis
+    )
+
     # Prepare batch of size 1
-    # Fixed start/goal for consistency or random
-    start = torch.tensor([[cfg.racing_radius_x, 0.0]], dtype=torch.float32, device=device) 
+    start = torch.tensor([[cfg.racing_radius_x, 0.0]], dtype=torch.float32, device=device)
     goal = torch.tensor([[cfg.racing_radius_x, 0.0]], dtype=torch.float32, device=device)
-    
+
     obs_tensor = torch.tensor([obs_positions], dtype=torch.float32, device=device)
     mask_tensor = torch.tensor([obs_mask], dtype=torch.bool, device=device)
-    
+
     context = {
         'start_states': start,
-        'goal_states': goal, 
+        'goal_states': goal,
         'obstacles': obs_tensor,
         'obstacle_mask': mask_tensor
     }
 
-    # 2. RUN SAMPLING (This was missing before!)
-    # We use the trainer's sampler
-    with torch.no_grad():
-        if trainer is None:
-            # Fallback if trainer not passed, though main() should pass it
-            scheduler = PotentialScheduler(num_timesteps=100)
-            trainer_temp = PotentialBasedTrainer(model, scheduler, device)
-            sampled_traj = trainer_temp.sample_with_potential_optimization(1, context, num_steps=50)
-        else:
-            sampled_traj = trainer.sample_with_potential_optimization(1, context, num_steps=50)
+    # 2. RUN SAMPLING
+    # Note: Do NOT use torch.no_grad() here - the sampler needs gradients for energy optimization
+    if trainer is None:
+        scheduler = PotentialScheduler(num_timesteps=100)
+        trainer_temp = PotentialBasedTrainer(model, scheduler, device)
+        sampled_traj = trainer_temp.sample_with_potential_optimization(1, context, num_steps=50)
+    else:
+        sampled_traj = trainer.sample_with_potential_optimization(1, context, num_steps=50)
 
-    test_traj = sampled_traj[0].cpu().numpy()
+    test_traj = sampled_traj[0].detach().cpu().numpy()
 
-    # 3. Compute Metrics (Same as before)
+    # 3. Compute Metrics using ellipse clearance
+    from potential_based_diffusion import compute_ellipse_clearance
+
     velocities = test_traj[1:] - test_traj[:-1]
     accelerations = velocities[1:] - velocities[:-1]
     avg_smoothness = np.mean(np.linalg.norm(accelerations, axis=1)) if accelerations.size > 0 else 0.0
-    
+
     min_clearance = float('inf')
     for obs, is_valid in zip(obs_positions, obs_mask):
-        if is_valid and obs[2] > 0:
-            distances = np.sqrt((test_traj[:, 0] - obs[0])**2 + (test_traj[:, 1] - obs[1])**2)
-            clearance = np.min(distances) - obs[2]
+        if is_valid and (obs[2] > 0 or obs[3] > 0):
+            # Use ellipse clearance calculation
+            obs_x, obs_y = obs[0], obs[1]
+            obs_major, obs_minor = obs[2], obs[3]
+            obs_orientation = obs[4] if len(obs) > 4 else 0.0
+
+            clearance = compute_ellipse_clearance(
+                test_traj, obs_x, obs_y, obs_major, obs_minor, obs_orientation
+            )
             min_clearance = min(min_clearance, clearance)
-    
-    if min_clearance == float('inf'): min_clearance = 10.0
-    
+
+    if min_clearance == float('inf'):
+        min_clearance = 10.0
+
     collision_free = min_clearance > 0.0
-    success_rate = 1.0 if min_clearance > 0.1 else 0.0 # Strict success check
-    
+    success_rate = 1.0 if min_clearance > 0.1 else 0.0
+
     metrics = {
         'epoch': epoch,
         'success_rate': success_rate,
@@ -264,7 +289,7 @@ def evaluate_model(model, device, epoch, trainer=None):
         'avg_clearance': max(0.0, min_clearance),
         'collision_free': collision_free,
     }
-    
+
     return metrics
 
 def main():
@@ -277,22 +302,37 @@ def main():
     parser.add_argument('--checkpoint_interval', type=int, default=500, help='Checkpoint save interval')
     parser.add_argument('--safety_margin', type=float, default=None, help='Override safety margin')
     parser.add_argument('--blend_factor', type=float, default=None, help='Override blend factor')
-    
+    parser.add_argument('--major_axis', type=float, default=1.0,
+                       help='Major axis of elliptical obstacles (along track tangent). Use same value as minor_axis for circles.')
+    parser.add_argument('--minor_axis', type=float, default=1.0,
+                       help='Minor axis of elliptical obstacles (along radial direction). Use same value as major_axis for circles.')
+
     args = parser.parse_args()
     
     if args.safety_margin is not None:
         cfg.obstacle_safety_margin = args.safety_margin
         cfg.inference_safety_margin = args.safety_margin
-        print(f"🔧 Using safety margin: {args.safety_margin}")
-    
+        print(f"Using safety margin: {args.safety_margin}")
+
     if args.blend_factor is not None:
         cfg.obstacle_blend_factor = args.blend_factor
         cfg.inference_blend_factor = args.blend_factor
-        print(f"🔧 Using blend factor: {args.blend_factor}")
-    
+        print(f"Using blend factor: {args.blend_factor}")
+
+    # Set obstacle shape parameters
+    cfg.obstacle_major_axis = args.major_axis
+    cfg.obstacle_minor_axis = args.minor_axis
+    if args.major_axis == args.minor_axis:
+        cfg.obstacle_shape = "circle"
+        print(f"Using circular obstacles: radius={args.major_axis}")
+    else:
+        cfg.obstacle_shape = "ellipse"
+        print(f"Using elliptical obstacles: major_axis={args.major_axis}, minor_axis={args.minor_axis}")
+
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"🚀 Starting training on {device}")
-    print(f"📋 Config: safety_margin={cfg.obstacle_safety_margin}, blend_factor={cfg.obstacle_blend_factor}")
+    print(f"Starting training on {device}")
+    print(f"Config: safety_margin={cfg.obstacle_safety_margin}, blend_factor={cfg.obstacle_blend_factor}")
+    print(f"Obstacle shape: {cfg.obstacle_shape} (major={cfg.obstacle_major_axis}, minor={cfg.obstacle_minor_axis})")
     
     os.makedirs(args.save_dir, exist_ok=True)
     
@@ -313,16 +353,20 @@ def main():
     eval_metrics = []
     best_success_rate = 0.0
     
-    print(f"\n🏁 Starting training for {args.epochs} epochs...")
-    
+    print(f"\nStarting training for {args.epochs} epochs...")
+
     # Visualize initial training data
-    print("\n📊 Generating sample training data...")
-    sample_data = create_potential_training_data(batch_size=args.batch_size, device=device)
+    print("\nGenerating sample training data...")
+    sample_data = create_potential_training_data(
+        batch_size=args.batch_size, device=device,
+        major_axis=args.major_axis, minor_axis=args.minor_axis
+    )
     visualize_training_data(*sample_data, args.save_dir)
-    
+
     for epoch in tqdm(range(args.epochs), desc="Training"):
         trajectories, starts, goals, obstacles, obstacle_mask = create_potential_training_data(
-            batch_size=args.batch_size, device=device
+            batch_size=args.batch_size, device=device,
+            major_axis=args.major_axis, minor_axis=args.minor_axis
         )
         
         context = {

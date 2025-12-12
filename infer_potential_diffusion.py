@@ -12,11 +12,12 @@ import random
 import datetime
 
 from potential_based_diffusion import (
-    PotentialBasedDiffusionModel, 
-    PotentialScheduler, 
+    PotentialBasedDiffusionModel,
+    PotentialScheduler,
     PotentialBasedTrainer,
     generate_valid_obstacles,
-    obstacle_blocks_track
+    obstacle_blocks_track,
+    compute_ellipse_clearance
 )
 from config import cfg
 
@@ -101,39 +102,81 @@ def generate_trajectory_safe(trainer, start, goal, obstacles, obstacle_mask, dev
     return traj
 
 
+def compute_path_length(traj: np.ndarray) -> float:
+    """Compute total path length of trajectory."""
+    segments = np.diff(traj, axis=0)
+    return np.sum(np.linalg.norm(segments, axis=1))
+
+
+def compute_racing_line_length() -> float:
+    """Compute approximate length of the racing line (ideal path)."""
+    # Approximate ellipse circumference using Ramanujan's formula
+    a = cfg.racing_radius_x
+    b = cfg.racing_radius_y
+    h = ((a - b) / (a + b)) ** 2
+    circumference = np.pi * (a + b) * (1 + 3*h / (10 + np.sqrt(4 - 3*h)))
+    return circumference
+
+
 def analyze_trajectory(trajectory, obstacles, obstacle_mask):
-    """Analyze trajectory quality."""
-    
+    """
+    Analyze trajectory quality with elliptical obstacle support.
+    Returns metrics including:
+    - min_clearance: minimum distance to any obstacle boundary (key comparison metric)
+    - avg_clearance: average clearance across all trajectory points
+    - path_length: total path length
+    - path_deviation: ratio of actual path length to ideal racing line length
+    - smoothness: average acceleration magnitude
+    """
     traj = trajectory.cpu().numpy()
-    
+
+    # Path length and deviation
+    path_length = compute_path_length(traj)
+    racing_line_length = compute_racing_line_length()
+    path_deviation = path_length / racing_line_length if racing_line_length > 0 else 1.0
+
     velocities = traj[1:] - traj[:-1]
     accelerations = velocities[1:] - velocities[:-1] if velocities.shape[0] >= 2 else np.array([])
     smoothness = np.mean(np.linalg.norm(accelerations, axis=1)) if accelerations.size > 0 else 0.0
-    
+
     min_clearance = float('inf')
+    total_clearance = 0.0
+    clearance_count = 0
+
     obs = obstacles.cpu().numpy()
     mask = obstacle_mask.cpu().numpy()
-    
+
     any_obstacle = False
     for j, (obstacle, is_valid) in enumerate(zip(obs, mask)):
-        if is_valid and obstacle[2] > 0:
+        if is_valid and (obstacle[2] > 0 or obstacle[3] > 0):
             any_obstacle = True
-            obs_pos = obstacle[:2]
-            obs_radius = obstacle[2]
-            
-            dists = np.linalg.norm(traj - obs_pos, axis=1)
-            clearance = np.min(dists) - obs_radius
+            obs_x, obs_y = obstacle[0], obstacle[1]
+            obs_major, obs_minor = obstacle[2], obstacle[3]
+            obs_orientation = obstacle[4] if len(obstacle) > 4 else 0.0
+
+            # Compute clearance to ellipse boundary
+            clearance = compute_ellipse_clearance(
+                traj, obs_x, obs_y, obs_major, obs_minor, obs_orientation
+            )
             min_clearance = min(min_clearance, clearance)
-    
+            total_clearance += clearance
+            clearance_count += 1
+
     if not any_obstacle:
         min_clearance = 999.0
-    
+        avg_clearance = 999.0
+    else:
+        avg_clearance = total_clearance / clearance_count if clearance_count > 0 else 999.0
+
     collision_free = min_clearance > 0.0
     safe_clearance = min_clearance > 0.5
-    
+
     return {
         'smoothness': smoothness,
         'min_clearance': min_clearance,
+        'avg_clearance': avg_clearance,
+        'path_length': path_length,
+        'path_deviation': path_deviation,
         'collision_free': collision_free,
         'safe_clearance': safe_clearance,
         'success': collision_free
@@ -190,25 +233,36 @@ def visualize_result(trajectory, start, goal, obstacles, obstacle_mask, save_pat
     if not np.allclose(start_np, goal_np):
         ax.plot(goal_np[0], goal_np[1], 'ro', markersize=12, label='Goal', zorder=10)
     
-    # Obstacles
+    # Obstacles (ellipses with orientation)
     obs = obstacles.cpu().numpy()
     mask = obstacle_mask.cpu().numpy()
-    
+
+    from matplotlib.patches import Ellipse
     for j, (obstacle, is_valid) in enumerate(zip(obs, mask)):
-        if is_valid and obstacle[2] > 0:
-            circle = plt.Circle((obstacle[0], obstacle[1]), obstacle[2], 
+        if is_valid and (obstacle[2] > 0 or obstacle[3] > 0):
+            obs_x, obs_y = obstacle[0], obstacle[1]
+            obs_major, obs_minor = obstacle[2], obstacle[3]
+            obs_orientation = obstacle[4] if len(obstacle) > 4 else 0.0
+
+            # Convert orientation from radians to degrees for matplotlib
+            angle_deg = np.degrees(obs_orientation)
+
+            # Draw ellipse (width=2*major, height=2*minor)
+            ellipse = Ellipse((obs_x, obs_y), 2*obs_major, 2*obs_minor, angle=angle_deg,
                               color='red', alpha=0.7, zorder=8,
                               label='Obstacle' if j == 0 else "")
-            ax.add_patch(circle)
-            
-            safety_radius = obstacle[2] + cfg.inference_safety_margin
-            safety_circle = plt.Circle((obstacle[0], obstacle[1]), safety_radius, 
+            ax.add_patch(ellipse)
+
+            # Safety ellipse
+            safety_major = obs_major + cfg.inference_safety_margin
+            safety_minor = obs_minor + cfg.inference_safety_margin
+            safety_ellipse = Ellipse((obs_x, obs_y), 2*safety_major, 2*safety_minor, angle=angle_deg,
                                      color='red', alpha=0.2, fill=False,
                                      linestyle='--', linewidth=1, zorder=7,
                                      label='Safety Zone' if j == 0 else "")
-            ax.add_patch(safety_circle)
-            
-            ax.plot(obstacle[0], obstacle[1], 'kx', markersize=8, markeredgewidth=2, zorder=9)
+            ax.add_patch(safety_ellipse)
+
+            ax.plot(obs_x, obs_y, 'kx', markersize=8, markeredgewidth=2, zorder=9)
     
     ax.set_xlim(-27, 27)
     ax.set_ylim(-18, 18)
@@ -231,19 +285,25 @@ def visualize_result(trajectory, start, goal, obstacles, obstacle_mask, save_pat
     plt.close()
 
 
-def create_test_scenarios():
+def create_test_scenarios(major_axis=None, minor_axis=None):
     """
     Create test scenarios using the SAME generation logic as training data.
+    Supports elliptical obstacles with configurable major/minor axes.
     """
-    
     racing_radius_x = cfg.racing_radius_x
     racing_radius_y = cfg.racing_radius_y
     safety_margin = cfg.inference_safety_margin
-    
+
+    # Use config values if not specified
+    if major_axis is None:
+        major_axis = cfg.obstacle_major_axis
+    if minor_axis is None:
+        minor_axis = cfg.obstacle_minor_axis
+
     scenarios = {}
-    
+
     # Single obstacle
-    obs_positions, obs_mask = generate_valid_obstacles(1, safety_margin)
+    obs_positions, obs_mask = generate_valid_obstacles(1, safety_margin, major_axis, minor_axis)
     scenarios['single_obstacle'] = {
         'name': 'Single Obstacle Test',
         'start': [racing_radius_x, 0.0],
@@ -251,9 +311,9 @@ def create_test_scenarios():
         'obstacles': obs_positions,
         'mask': obs_mask
     }
-    
+
     # Double obstacle
-    obs_positions, obs_mask = generate_valid_obstacles(2, safety_margin)
+    obs_positions, obs_mask = generate_valid_obstacles(2, safety_margin, major_axis, minor_axis)
     scenarios['double_obstacle'] = {
         'name': 'Double Obstacle Test',
         'start': [racing_radius_x, 0.0],
@@ -261,9 +321,9 @@ def create_test_scenarios():
         'obstacles': obs_positions,
         'mask': obs_mask
     }
-    
+
     # Three obstacles
-    obs_positions, obs_mask = generate_valid_obstacles(3, safety_margin)
+    obs_positions, obs_mask = generate_valid_obstacles(3, safety_margin, major_axis, minor_axis)
     scenarios['three_spread'] = {
         'name': 'Three Spread Obstacles',
         'start': [racing_radius_x, 0.0],
@@ -271,9 +331,9 @@ def create_test_scenarios():
         'obstacles': obs_positions,
         'mask': obs_mask
     }
-    
+
     # Slalom (3 obstacles)
-    obs_positions, obs_mask = generate_valid_obstacles(3, safety_margin)
+    obs_positions, obs_mask = generate_valid_obstacles(3, safety_margin, major_axis, minor_axis)
     scenarios['slalom'] = {
         'name': 'Slalom Challenge',
         'start': [racing_radius_x, 0.0],
@@ -281,9 +341,9 @@ def create_test_scenarios():
         'obstacles': obs_positions,
         'mask': obs_mask
     }
-    
+
     # Dense field (3 obstacles)
-    obs_positions, obs_mask = generate_valid_obstacles(3, safety_margin)
+    obs_positions, obs_mask = generate_valid_obstacles(3, safety_margin, major_axis, minor_axis)
     scenarios['dense_field'] = {
         'name': 'Dense Obstacle Field',
         'start': [racing_radius_x, 0.0],
@@ -291,56 +351,72 @@ def create_test_scenarios():
         'obstacles': obs_positions,
         'mask': obs_mask
     }
-    
-    # Safe test (obstacles inside track area, not on racing line)
+
+    # Safe test (obstacles away from racing line, using ellipse format)
     scenarios['safe_test'] = {
         'name': 'Safe Test (Away from Racing Line)',
         'start': [racing_radius_x, 0.0],
         'goal': [racing_radius_x, 0.0],
         'obstacles': [
-            [random.uniform(3, 8), random.uniform(6, 10), 1.0],
-            [random.uniform(-8, -3), random.uniform(-10, -6), 1.0],
-            [0.0, 0.0, 0.0]
+            [random.uniform(3, 8), random.uniform(6, 10), major_axis, minor_axis, 0.0],
+            [random.uniform(-8, -3), random.uniform(-10, -6), major_axis, minor_axis, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0]
         ],
         'mask': [True, True, False]
     }
-    
-    print(f"✅ Generated {len(scenarios)} valid test scenarios")
-    
+
+    shape_desc = "circular" if major_axis == minor_axis else "elliptical"
+    print(f"Generated {len(scenarios)} valid test scenarios with {shape_desc} obstacles")
+
     return scenarios
 
 
 def main():
     parser = argparse.ArgumentParser(description='Inference with trained model')
     parser.add_argument('--model', type=str, required=True, help='Path to trained model')
-    parser.add_argument('--scenario', type=str, default='all', 
-                       choices=['single_obstacle', 'double_obstacle', 'three_spread', 
+    parser.add_argument('--scenario', type=str, default='all',
+                       choices=['single_obstacle', 'double_obstacle', 'three_spread',
                                'slalom', 'dense_field', 'safe_test', 'all'],
                        help='Test scenario to run')
     parser.add_argument('--save_dir', type=str, default='./results', help='Results directory')
     parser.add_argument('--visualize', action='store_true', help='Save visualizations')
     parser.add_argument('--safety_margin', type=float, default=None, help='Override safety margin')
     parser.add_argument('--blend_factor', type=float, default=None, help='Override blend factor')
-    
+    parser.add_argument('--major_axis', type=float, default=1.0,
+                       help='Major axis of elliptical obstacles (along track tangent). Use same value as minor_axis for circles.')
+    parser.add_argument('--minor_axis', type=float, default=1.0,
+                       help='Minor axis of elliptical obstacles (along radial direction). Use same value as major_axis for circles.')
+
     args = parser.parse_args()
-    
+
     if args.safety_margin is not None:
         cfg.inference_safety_margin = args.safety_margin
-        print(f"🔧 Using safety margin: {args.safety_margin}")
-    
+        print(f"Using safety margin: {args.safety_margin}")
+
     if args.blend_factor is not None:
         cfg.inference_blend_factor = args.blend_factor
-        print(f"🔧 Using blend factor: {args.blend_factor}")
-    
+        print(f"Using blend factor: {args.blend_factor}")
+
+    # Set obstacle shape parameters
+    cfg.obstacle_major_axis = args.major_axis
+    cfg.obstacle_minor_axis = args.minor_axis
+    if args.major_axis == args.minor_axis:
+        cfg.obstacle_shape = "circle"
+        print(f"Using circular obstacles: radius={args.major_axis}")
+    else:
+        cfg.obstacle_shape = "ellipse"
+        print(f"Using elliptical obstacles: major_axis={args.major_axis}, minor_axis={args.minor_axis}")
+
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"🎯 Running inference on {device}")
-    print(f"📋 Config: safety_margin={cfg.inference_safety_margin}, blend_factor={cfg.inference_blend_factor}")
+    print(f"Running inference on {device}")
+    print(f"Config: safety_margin={cfg.inference_safety_margin}, blend_factor={cfg.inference_blend_factor}")
+    print(f"Obstacle shape: {cfg.obstacle_shape} (major={cfg.obstacle_major_axis}, minor={cfg.obstacle_minor_axis})")
     
     os.makedirs(args.save_dir, exist_ok=True)
     
     trainer, checkpoint = load_model_safe(args.model, device)
-    
-    scenarios = create_test_scenarios()
+
+    scenarios = create_test_scenarios(major_axis=args.major_axis, minor_axis=args.minor_axis)
     
     if args.scenario == 'all':
         test_scenarios = scenarios
@@ -355,8 +431,12 @@ def main():
         print(f"\n📋 Testing: {scenario_data['name']}")
         
         for i, (obs, is_valid) in enumerate(zip(scenario_data['obstacles'], scenario_data['mask'])):
-            if is_valid and obs[2] > 0:
-                print(f"   Obstacle {i+1}: pos=({obs[0]:.1f}, {obs[1]:.1f}), radius={obs[2]:.2f}m")
+            if is_valid and (obs[2] > 0 or obs[3] > 0):
+                obs_orientation = obs[4] if len(obs) > 4 else 0.0
+                if obs[2] == obs[3]:
+                    print(f"   Obstacle {i+1}: pos=({obs[0]:.1f}, {obs[1]:.1f}), radius={obs[2]:.2f}m")
+                else:
+                    print(f"   Obstacle {i+1}: pos=({obs[0]:.1f}, {obs[1]:.1f}), axes=({obs[2]:.2f}, {obs[3]:.2f}), angle={np.degrees(obs_orientation):.1f}deg")
         
         start = torch.tensor(scenario_data['start'], dtype=torch.float32, device=device)
         goal = torch.tensor(scenario_data['goal'], dtype=torch.float32, device=device)
@@ -367,10 +447,13 @@ def main():
         
         analysis = analyze_trajectory(trajectory, obstacles, obstacle_mask)
         
-        status = "✅ SUCCESS" if analysis['success'] else "❌ FAILED"
+        status = "SUCCESS" if analysis['success'] else "FAILED"
         print(f"   Result: {status}")
-        print(f"   Clearance: {analysis['min_clearance']:.2f}m")
-        print(f"   Smoothness: {analysis['smoothness']:.3f}")
+        print(f"   Min Clearance: {analysis['min_clearance']:.3f}m (key metric)")
+        print(f"   Avg Clearance: {analysis['avg_clearance']:.3f}m")
+        print(f"   Path Length: {analysis['path_length']:.2f}m")
+        print(f"   Path Deviation: {analysis['path_deviation']:.3f} (1.0 = ideal)")
+        print(f"   Smoothness: {analysis['smoothness']:.4f}")
         print(f"   Safe racing: {analysis['safe_clearance']}")
         
         if args.visualize:
@@ -379,17 +462,32 @@ def main():
         
         results[scenario_name] = analysis
     
-    print(f"\n🎉 Inference complete!")
+    print(f"\nInference complete!")
     successful_tests = sum(1 for r in results.values() if r['success'])
     total_tests = len(results)
-    print(f"📊 Overall success rate: {successful_tests}/{total_tests} ({successful_tests/total_tests:.1%})")
-    
+    print(f"Overall success rate: {successful_tests}/{total_tests} ({successful_tests/total_tests:.1%})")
+
+    # Compute aggregate metrics for comparison
+    clearances = [r['min_clearance'] for r in results.values() if r['min_clearance'] < 900]
+    path_deviations = [r['path_deviation'] for r in results.values()]
+    smoothnesses = [r['smoothness'] for r in results.values()]
+
+    if clearances:
+        avg_min_clearance = np.mean(clearances)
+        print(f"\n=== COMPARISON METRICS ===")
+        print(f"Average Min Clearance: {avg_min_clearance:.3f}m")
+        print(f"Average Path Deviation: {np.mean(path_deviations):.3f}")
+        print(f"Average Smoothness: {np.mean(smoothnesses):.4f}")
+        print(f"Obstacle shape: {cfg.obstacle_shape} (major={cfg.obstacle_major_axis}, minor={cfg.obstacle_minor_axis})")
+        print(f"==========================")
+
+    print(f"\nPer-scenario results:")
     for scenario_name, result in results.items():
-        status = "✅" if result['success'] else "❌"
-        print(f"   {status} {scenario_name}: clearance={result['min_clearance']:.2f}m")
-    
+        status = "OK" if result['success'] else "FAIL"
+        print(f"   [{status}] {scenario_name}: min_clearance={result['min_clearance']:.3f}m, path_dev={result['path_deviation']:.3f}")
+
     if args.visualize:
-        print(f"🖼️ Visualizations saved to: {args.save_dir}")
+        print(f"\nVisualizations saved to: {args.save_dir}")
 
 
 if __name__ == '__main__':
