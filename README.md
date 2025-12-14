@@ -78,6 +78,20 @@ potential_diffusion/
 ├── infer_potential_diffusion.py   # Professional inference
 ├── requirements.txt               # Dependencies
 ├── README.md                     # This file
+├──simulator
+    ├──core
+        ├── config.py
+        ├── dynamics.py
+        ├── geometry.py
+        ├── potential_field.py
+        ├── simulator.py
+    ├── envs
+        ├── elliptical_track_env.py
+    ├── scripts
+        ├── run_ellipitacal_demo.py
+    ├── utils
+        ├── timing.py
+        ├── visualization.py    
 └── outputs/                      # Generated results
     ├── checkpoints/              # Trained models
     │   ├── trained_model.pt      # Final model
