@@ -100,8 +100,8 @@ potential_diffusion/
     │   ├── best_model.pt           # Best performing model
     │   └── training_data/          # Exported training data
     └── results/                    # Inference results
-    │   ├── *_results.png           # Visualizations
-    │   └── *_results.json          # Detailed metrics
+        ├── *_results.png           # Visualizations
+        └── *_results.json          # Detailed metrics
 ```
 
 ## 🏗️ **Architecture**
@@ -148,29 +148,27 @@ class PotentialBasedDiffusionModel(nn.Module):
 
 ```
 
-
-
 ### **Training Process**
-1. **Generate synthetic data**: Smooth racing trajectories with obstacles
-2. **Add noise**: Forward diffusion `x_t = √ᾱ_t x_0 + √(1-ᾱ_t) ε`
-3. **Train denoiser**: `Loss = ||ε - ∇E_θ(x_t)||²` (Equation 4)
-4. **Result**: Energy gradients point toward clean trajectories
+1. **Generate training trajectories** Closed-loop rollouts are generated using the simulator’s baseline controller on the elliptical track. These trajectories are dynamically feasible but not treated as expert or optimal demonstrations,
+2. **Add diffusion noise**: Gaussian noise is added to waypoint sequences according to a diffusion schedule `x_t = √ᾱ_t x_0 + √(1-ᾱ_t) ε`
+3. **Train refinement network**: The model is trained to predict a per-waypoint update field that is consistent with the refinement direction implied by the diffusion corruption, following a score-matching style objective.
+4. **Result**: The learned update field behaves like the gradient of an implicit potential, pointing corrupted trajectories toward smooth, collision-free paths.
 
 ### **Inference Process** 
-1. **Initialize**: Start near racing line instead of pure noise
-2. **Compose energies**: `E_total = E_model + w₁E_obstacles + w₂E_track + w₃E_smooth`
-3. **Optimize**: Follow energy gradients with stochastic updates
-4. **Refine**: Apply smoothing and enforce start/goal constraints
+1. **Initialize with warm start**: Trajectories are initialized near the racing line using fixed start and terminal anchor states, rather than from pure noise.
+2. **Compute total refinement direction**: `At each diffusion step, the learned update field is combined with analytic gradient terms for obstacle avoidance, track boundaries, and smoothness.
+3. **Iterative refinement**: Trajectories are updated using stochastic gradient steps while keeping the start and terminal anchor waypoints fixed
+4. **Refine**: The refinement process produces smooth, on-track trajectories that avoid obstacles without relying on a fixed, hand-designed cost function.
 
 ## 📊 **Training Pipeline Features**
 
 ### **🎛️ Training Script (`train_potential_diffusion.py`)**
-- **Comprehensive training** with periodic evaluation
-- **Training data visualization** - See what synthetic data looks like
-- **Progress tracking** - 6-panel dashboard with loss, success rate, smoothness
-- **Model checkpointing** - Regular saves + best model tracking
-- **Data export** - Training data saved as `.pkl` files
-- **Configurable** - All parameters adjustable via command line
+- Full training loop with periodic evaluation
+- Visualization of generated training trajectories
+- Tracking of loss and refinement quality metrics
+- Model checkpointing and best-model selection
+- Optional export of training data for analysis
+- Command-line configuration of hyperparameters
 
 ### **📈 Training Outputs**
 ```
@@ -185,7 +183,7 @@ checkpoints/
     ├── training_data_epoch_1000.pkl
     └── training_data_epoch_2000.pkl
 ```
-
+FIXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 ## 🎯 **Inference Pipeline Features**
 
 ### **🏎️ Built-in Racing Scenarios**
@@ -193,6 +191,7 @@ checkpoints/
 2. **Mixed Walls** - Obstacles on both inner and outer track walls  
 3. **Dense Field** - Multiple overlapping obstacles for precision testing
 4. **Slalom** - Alternating obstacles requiring weaving motion
+FIXXXXXXXXXXXXXXXXXXXXXXXXXXX WITH FINAL LAYOUTS
 
 ### **📊 Comprehensive Analysis**
 For each trajectory, the system computes:
@@ -200,14 +199,15 @@ For each trajectory, the system computes:
 - **Performance metrics** - Speed, distance, acceleration
 - **Quality metrics** - Smoothness (curvature), efficiency
 - **Safety metrics** - Minimum clearance, track violations
+FFFFFFIXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX with whateve we ned up doing
 
-### **🖼️ Professional Visualizations**
+### **🖼️ Track Visualizations**
 - **Track layout** with inner/outer boundaries and racing line
 - **Generated trajectories** with success/failure color coding
 - **Direction arrows** showing trajectory flow
 - **Obstacles** with safety zones and avoidance radii
 - **Detailed metrics** displayed on each plot
-
+DOOOOOOOOOOOOOOOOOOOO WE NEED THIS?
 ## ⚡ **Energy Composition**
 
 ```python
