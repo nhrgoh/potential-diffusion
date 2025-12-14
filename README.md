@@ -276,7 +276,6 @@ safety_margin: 2.5           # Obstacle clearance distance
 CONFRIM WITH FINAL LAYOUTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT
 ## 🔬 **Model Details vs Paper**
 
-## 🔬 Model Details vs Paper
 
 | Component | Luo et al. (ICML 2024) | Our Implementation |
 |---------|------------------------|-------------------|
@@ -287,11 +286,6 @@ CONFRIM WITH FINAL LAYOUTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT
 | Sampling | Gradient-based diffusion refinement | Gradient-based refinement with warm start and analytic constraints |
 
 
-### **Key Adaptations for Racing**
-- **Simplified architecture** for faster experimentation
-- **Racing-specific initialization** (near racing line vs pure noise)
-- **Track-aware energy functions** (elliptical boundaries)
-- **Racing-quality post-processing** (smoothing for realistic motion)
 
 ## 📈 **Expected Performance**
 
