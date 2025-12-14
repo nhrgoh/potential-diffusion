@@ -191,6 +191,7 @@ FIXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 2. **Mixed Walls** - Obstacles on both inner and outer track walls  
 3. **Dense Field** - Multiple overlapping obstacles for precision testing
 4. **Slalom** - Alternating obstacles requiring weaving motion
+   
 FIXXXXXXXXXXXXXXXXXXXXXXXXXXX WITH FINAL LAYOUTS
 
 ### **📊 Comprehensive Analysis**
@@ -199,6 +200,7 @@ For each trajectory, the system computes:
 - **Performance metrics** - Speed, distance, acceleration
 - **Quality metrics** - Smoothness (curvature), efficiency
 - **Safety metrics** - Minimum clearance, track violations
+  
 FFFFFFIXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX with whateve we ned up doing
 
 ### **🖼️ Track Visualizations**
@@ -208,6 +210,8 @@ FFFFFFIXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX with whateve we ned up doing
 - **Obstacles** with safety zones and avoidance radii
 - **Detailed metrics** displayed on each plot
 DOOOOOOOOOOOOOOOOOOOO WE NEED THIS?
+
+
 ## ⚡ **Energy Composition**
 
 During inference, trajectory refinement is guided by a combination of learned and analytic energy terms. The total energy used for gradient-based updates is:
@@ -272,13 +276,16 @@ safety_margin: 2.5           # Obstacle clearance distance
 CONFRIM WITH FINAL LAYOUTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT
 ## 🔬 **Model Details vs Paper**
 
-| Component | Paper | Our Implementation |
-|-----------|-------|-------------------|
-| **Backbone** | U-Net + Transformer | MLP with residuals |
-| **Scale** | 48 horizon, 512 batch, 2M iter | 500 horizon, 16 batch, 2K iter |
-| **Energy** | `E_L2 = ½||f_θ(x,t)||²` | ✅ Same L2 parameterization |
-| **Training** | `||ε - ∇E_θ||²` | ✅ Same denoising objective |
-| **Sampling** | `q^{s-1} = q^s - γε + ξ` | ✅ Same optimization process |
+## 🔬 Model Details vs Paper
+
+| Component | Luo et al. (ICML 2024) | Our Implementation |
+|---------|------------------------|-------------------|
+| Backbone | U-Net + Transformer | Residual MLP-based trajectory network |
+| Training scale | 48 horizon, 512 batch, ~2M iterations | 500 horizon, 16 batch, ~2K iterations |
+| Energy form | \( E_{L2} = \tfrac12 \lVert f_\theta(x,t) \rVert^2 \) | Same L2-based energy construction |
+| Training objective | Score-matching denoising | Score-matching style denoising objective |
+| Sampling | Gradient-based diffusion refinement | Gradient-based refinement with warm start and analytic constraints |
+
 
 ### **Key Adaptations for Racing**
 - **Simplified architecture** for faster experimentation
