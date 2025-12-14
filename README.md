@@ -210,14 +210,29 @@ FFFFFFIXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX with whateve we ned up doing
 DOOOOOOOOOOOOOOOOOOOO WE NEED THIS?
 ## ⚡ **Energy Composition**
 
+During inference, trajectory refinement is guided by a combination of learned and analytic energy terms. The total energy used for gradient-based updates is:
 ```python
-E_total = E_model + 8.0×E_obstacles + 2.0×E_track + 1.0×E_smooth
-```
+E_total = E_model 
+        + w_obs · E_obstacles 
+        + w_track · E_track 
+        + w_smooth · E_smooth
 
-- **E_model**: Learned racing preferences from training
-- **E_obstacles**: Exponential repulsion with configurable safety margin
-- **E_track**: Boundary violation penalties (inner + outer walls)
-- **E_smooth**: Acceleration magnitude penalty for realistic motion
+```
+where: 
+- E_model
+Implicit model energy derived from the diffusion network’s per-waypoint update field
+(computed as a squared norm of predicted updates)
+
+- E_obstacles
+Analytic obstacle avoidance term based on distance to obstacle centers, with a configurable safety margin
+
+- E_track
+Analytic penalty for violations of inner and outer track boundaries
+
+- E_smooth
+Regularization term penalizing large waypoint-to-waypoint deviations to encourage smooth trajectories
+
+The obstacle, track, and smoothness terms are not learned. They are combined with the model-derived energy during inference to stabilize refinement and enforce safety constraints.
 
 ## 🎛️ **Configuration & Tuning**
 
@@ -242,7 +257,7 @@ learning_rate: 2e-4          # Training rate
 batch_size: 16               # Training batch size
 max_epochs: 2000             # Training duration
 ```
-
+CONFRIM WITH FINAL LAYOUTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT
 ### **Inference Parameters**
 ```python
 # Energy weights (adjustable in code)
@@ -254,7 +269,7 @@ smoothness_weight: 1.0       # Motion quality
 num_steps: 50                # Diffusion steps (quality vs speed)
 safety_margin: 2.5           # Obstacle clearance distance
 ```
-
+CONFRIM WITH FINAL LAYOUTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT
 ## 🔬 **Model Details vs Paper**
 
 | Component | Paper | Our Implementation |
