@@ -82,43 +82,73 @@ potential_diffusion/
 ├── README.md                       # This file
 ├──simulator
     ├──core
-        ├── config.py               # Simulator Configuration
-        ├── dynamics.py             # Bicycle-model dynamics with low-level controller
-        ├── geometry.py             # Track geometry 
-        ├── potential_field.py      # Potential field components: baseline raceline guidance planner
-        ├── simulator.py            # Closed-loop simulator wrapper 
+    │   ├── config.py               # Simulator Configuration
+    │   ├── dynamics.py             # Bicycle-model dynamics with low-level controller
+    │   ├── geometry.py             # Track geometry 
+    │   ├── potential_field.py      # Potential field components: baseline raceline guidance planner
+    │   └── simulator.py            # Closed-loop simulator wrapper 
     ├── envs
-        ├── elliptical_track_env.py # Gym-like wrapper around the closed-loop simulator
+       └── elliptical_track_env.py # Gym-like wrapper around the closed-loop simulator
     ├── scripts
-        ├── run_ellipitacal_demo.py # Demo showing simulator enviornment
+        └── run_ellipitacal_demo.py # Demo showing simulator enviornment
     ├── utils
-        ├── timing.py
-        ├── visualization.py    
-└── outputs/                      # Generated results
-    ├── checkpoints/              # Trained models
-    │   ├── trained_model.pt      # Final model
-    │   ├── best_model.pt         # Best performing model
-    │   └── training_data/        # Exported training data
-    └── results/                  # Inference results
-        ├── *_results.png         # Visualizations
-        └── *_results.json        # Detailed metrics
+    │    ├── timing.py              # Lap timing helper
+    │    └── visualization.py       # Matplotlib visualizer and animator for simulation
+└── outputs/                        # Generated results
+    ├── checkpoints/                # Trained models
+    │   ├── trained_model.pt        # Final model
+    │   ├── best_model.pt           # Best performing model
+    │   └── training_data/          # Exported training data
+    └── results/                    # Inference results
+    │   ├── *_results.png           # Visualizations
+    │   └── *_results.json          # Detailed metrics
 ```
 
 ## 🏗️ **Architecture**
 
-### **Energy Function Model**
+### **Trajectory Refinement Network**
 ```python
 class PotentialBasedDiffusionModel(nn.Module):
-    # Input: [batch, trajectory_length, state_dim] + timesteps + context
-    # Output: [batch] scalar energy per trajectory
-    
-    def forward(self, trajectories, timesteps, context):
-        h = input_proj(trajectories) + pos_embed + time_embed(timesteps)
-        # Add start/goal conditioning
-        # Process through MLP layers with residuals
-        energies = energy_head(h).sum(dim=1)  # Sum over trajectory
-        return energies
+    # Input:
+    #   trajectories: [B, T, D]
+    #   timesteps:    [B]  (typically normalized to [0,1])
+    #   context: optional dict with:
+    #       'start_states': [B, D] or [B, 1, D]
+    #       'goal_states' : [B, D] or [B, 1, D]
+    #
+    # Output:
+    #   f_theta: [B, T, D]  (per-waypoint update / vector field)
+
+    def forward(self, trajectories, timesteps, context=None):
+        B, T, D = trajectories.shape
+
+        t_emb = self.time_embed(timesteps.float().unsqueeze(-1))  # [B, C]
+
+        h = self.input_proj(trajectories)                         # [B, T, C]
+        h = h + self.pos_embed[:T].unsqueeze(0)                   # [B, T, C]
+        h = h + t_emb.unsqueeze(1)                                # [B, T, C]
+
+        # Start/goal conditioning injected into first/last waypoint tokens
+        if context is not None:
+            if "start_states" in context:
+                start_feat = self.start_embed(context["start_states"])
+                h[:, 0] = h[:, 0] + (start_feat.squeeze(1) if start_feat.ndim == 3 else start_feat)
+
+            if "goal_states" in context:
+                goal_feat = self.goal_embed(context["goal_states"])
+                h[:, -1] = h[:, -1] + (goal_feat.squeeze(1) if goal_feat.ndim == 3 else goal_feat)
+
+        h = self.transformer_layer(h)      # self-attention over the trajectory
+        for layer in self.layers:          # residual MLP blocks
+            h = h + layer(h)
+
+        f_theta = self.vector_head(h)      # [B, T, D]
+        return f_theta
+
+
 ```
+
+
 
 ### **Training Process**
 1. **Generate synthetic data**: Smooth racing trajectories with obstacles
