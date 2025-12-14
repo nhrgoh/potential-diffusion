@@ -1,19 +1,21 @@
 # Potential Based Diffusion for Racing Trajectory Planning
 
-This repository implements **Potential Based Diffusion Motion Planning** for autonomous racing applications, following the paper by Luo et al. ([arXiv:2407.06169](https://arxiv.org/pdf/2407.06169)).
+This repository implements **Potential-Based Diffusion Motion Planning** for autonomous racing applications, inspired by the paper by Luo et al. ([arXiv:2407.06169](https://arxiv.org/pdf/2407.06169)).
 
 ## 🎯 **Overview**
 
-The core idea is to learn an **energy function** `E_θ(trajectory, time, context)` where:
+The core idea is to learn an implicit potential energy landscape over trajectory, where a diffusion model predicts gradient updates that iteratively refine trajectories towards smooth, collision free racing paths.
 - **Low energy** = Good racing trajectory (smooth, obstacle-free, on-track)
 - **High energy** = Bad trajectory (collisions, off-track, jerky)
 
-During inference, we use **energy gradients** to guide trajectory optimization:
+During inference, trajectories are refined by following learned, gradient updates:
 ```
 q^{s-1} = q^s - γ∇E(q^s) + ξ
 ```
-
-This allows composable constraint handling by combining multiple energy terms.
+Interpretation:
+- Model predicts update directions that behave like energy gradients
+- These updates iteratively push trajectories toward safer, smoother solutions
+- Different constraints (track geometry and obstacles) influence the refinement through contextual conditioning
 
 ## 🚀 **Complete Pipeline: Quick Start**
 
@@ -71,24 +73,24 @@ python infer_potential_diffusion.py \
 
 ```
 potential_diffusion/
-├── config.py                      # Track configuration & parameters
-├── potential_based_diffusion.py   # Core model architecture  
-├── quick_demo.py                  # Quick test (3min train+test)
-├── train_potential_diffusion.py   # Full training pipeline
-├── infer_potential_diffusion.py   # Professional inference
-├── requirements.txt               # Dependencies
-├── README.md                     # This file
+├── config.py                       # Track configuration & parameters
+├── potential_based_diffusion.py    # Core model architecture  
+├── quick_demo.py                   # Quick test (3min train+test)
+├── train_potential_diffusion.py    # Full training pipeline
+├── infer_potential_diffusion.py    # Professional inference
+├── requirements.txt                # Dependencies
+├── README.md                       # This file
 ├──simulator
     ├──core
-        ├── config.py
-        ├── dynamics.py
-        ├── geometry.py
-        ├── potential_field.py
-        ├── simulator.py
+        ├── config.py               # Simulator Configuration
+        ├── dynamics.py             # Bicycle-model dynamics with low-level controller
+        ├── geometry.py             # Track geometry 
+        ├── potential_field.py      # Potential field components: baseline raceline guidance planner
+        ├── simulator.py            # Closed-loop simulator wrapper 
     ├── envs
-        ├── elliptical_track_env.py
+        ├── elliptical_track_env.py # Gym-like wrapper around the closed-loop simulator
     ├── scripts
-        ├── run_ellipitacal_demo.py
+        ├── run_ellipitacal_demo.py # Demo showing simulator enviornment
     ├── utils
         ├── timing.py
         ├── visualization.py    
