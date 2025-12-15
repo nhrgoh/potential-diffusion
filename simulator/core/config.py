@@ -24,4 +24,8 @@ class SimConfig:
     camera_follow: bool = True
     camera_margin: float = 8.0
 
+    
+
+
+
 cfg = SimConfig()

@@ -42,8 +42,8 @@ class SimConfig:
     
     # Energy composition weights
     weight_model_energy: float = 1.0
-    weight_obstacle_energy: float = 8.0
-    weight_track_energy: float = 2.0
+    weight_obstacle_energy: float = 100.0
+    weight_track_energy: float = 20.0
     weight_smoothness_energy: float = 1.0
     
     # Diffusion sampling parameters
@@ -54,6 +54,16 @@ class SimConfig:
     obstacle_min_radius: float = 0.8
     obstacle_max_radius: float = 1.3
     obstacle_radial_offset_range: float = 1.5
+
+    # Obstacle shape parameters (ellipse support)
+    # When major_axis == minor_axis, obstacle is a circle
+    # major_axis is oriented tangent to track centerline
+    obstacle_shape: str = "circle"  # "circle" or "ellipse"
+    obstacle_major_axis: float = 1.0  # along tangent direction
+    obstacle_minor_axis: float = 1.0  # along radial direction
+
+    #moving obstacles
+    moving_obstacle_omega = 0.01
     
     # Derived properties
     @property

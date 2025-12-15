@@ -9,6 +9,10 @@ Usage:
     python quick_demo.py
 """
 
+# Fix OpenMP library conflict on Windows (PyTorch + NumPy)
+import os
+os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
+
 import torch
 import torch.optim as optim
 import numpy as np
@@ -81,8 +85,10 @@ def quick_train_and_test():
     # Test trajectory generation using REAL DIFFUSION
     print("\n🏁 Generating test trajectories using REAL DIFFUSION...")
     
-    racing_radius_x = 21.875
-    racing_radius_y = 14.0
+    # racing_radius_x = 21.875
+    # racing_radius_y = 14.0
+    racing_radius_x = cfg.racing_radius_x
+    racing_radius_y = cfg.racing_radius_y   
     
     # Track dimensions (from config)
     track_outer_x = cfg.track_scale_x  # 25.0
