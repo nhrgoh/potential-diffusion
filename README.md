@@ -1,19 +1,21 @@
 # Potential Based Diffusion for Racing Trajectory Planning
 
-This repository implements **Potential Based Diffusion Motion Planning** for autonomous racing applications, following the paper by Luo et al. ([arXiv:2407.06169](https://arxiv.org/pdf/2407.06169)).
+This repository implements **Potential-Based Diffusion Motion Planning** for autonomous racing applications, inspired by the paper by Luo et al. ([arXiv:2407.06169](https://arxiv.org/pdf/2407.06169)).
 
 ## 🎯 **Overview**
 
-The core idea is to learn an **energy function** `E_θ(trajectory, time, context)` where:
+The core idea is to learn an implicit potential energy landscape over trajectory, where a diffusion model predicts gradient updates that iteratively refine trajectories towards smooth, collision free racing paths.
 - **Low energy** = Good racing trajectory (smooth, obstacle-free, on-track)
 - **High energy** = Bad trajectory (collisions, off-track, jerky)
 
-During inference, we use **energy gradients** to guide trajectory optimization:
+During inference, trajectories are refined by following learned, gradient updates:
 ```
 q^{s-1} = q^s - γ∇E(q^s) + ξ
 ```
-
-This allows composable constraint handling by combining multiple energy terms.
+Interpretation:
+- Model predicts update directions that behave like energy gradients
+- These updates iteratively push trajectories toward safer, smoother solutions
+- Different constraints (track geometry and obstacles) influence the refinement through contextual conditioning
 
 ## 🚀 **Complete Pipeline: Quick Start**
 
@@ -71,60 +73,102 @@ python infer_potential_diffusion.py \
 
 ```
 potential_diffusion/
-├── config.py                      # Track configuration & parameters
-├── potential_based_diffusion.py   # Core model architecture  
-├── quick_demo.py                  # Quick test (3min train+test)
-├── train_potential_diffusion.py   # Full training pipeline
-├── infer_potential_diffusion.py   # Professional inference
-├── requirements.txt               # Dependencies
-├── README.md                     # This file
-└── outputs/                      # Generated results
-    ├── checkpoints/              # Trained models
-    │   ├── trained_model.pt      # Final model
-    │   ├── best_model.pt         # Best performing model
-    │   └── training_data/        # Exported training data
-    └── results/                  # Inference results
-        ├── *_results.png         # Visualizations
-        └── *_results.json        # Detailed metrics
+├── config.py                       # Track configuration & parameters
+├── potential_based_diffusion.py    # Core model architecture  
+├── quick_demo.py                   # Quick test (3min train+test)
+├── train_potential_diffusion.py    # Full training pipeline
+├── infer_potential_diffusion.py    # Professional inference
+├── requirements.txt                # Dependencies
+├── README.md                       # This file
+├──simulator
+    ├──core
+    │   ├── config.py               # Simulator Configuration
+    │   ├── dynamics.py             # Bicycle-model dynamics with low-level controller
+    │   ├── geometry.py             # Track geometry 
+    │   ├── potential_field.py      # Potential field components: baseline raceline guidance planner
+    │   └── simulator.py            # Closed-loop simulator wrapper 
+    ├── envs
+       └── elliptical_track_env.py # Gym-like wrapper around the closed-loop simulator
+    ├── scripts
+        └── run_ellipitacal_demo.py # Demo showing simulator enviornment
+    ├── utils
+    │    ├── timing.py              # Lap timing helper
+    │    └── visualization.py       # Matplotlib visualizer and animator for simulation
+└── outputs/                        # Generated results
+    ├── checkpoints/                # Trained models
+    │   ├── trained_model.pt        # Final model
+    │   ├── best_model.pt           # Best performing model
+    │   └── training_data/          # Exported training data
+    └── results/                    # Inference results
+        ├── *_results.png           # Visualizations
+        └── *_results.json          # Detailed metrics
 ```
 
 ## 🏗️ **Architecture**
 
-### **Energy Function Model**
+### **Trajectory Refinement Network**
 ```python
 class PotentialBasedDiffusionModel(nn.Module):
-    # Input: [batch, trajectory_length, state_dim] + timesteps + context
-    # Output: [batch] scalar energy per trajectory
-    
-    def forward(self, trajectories, timesteps, context):
-        h = input_proj(trajectories) + pos_embed + time_embed(timesteps)
-        # Add start/goal conditioning
-        # Process through MLP layers with residuals
-        energies = energy_head(h).sum(dim=1)  # Sum over trajectory
-        return energies
+    # Input:
+    #   trajectories: [B, T, D]
+    #   timesteps:    [B]  (typically normalized to [0,1])
+    #   context: optional dict with:
+    #       'start_states': [B, D] or [B, 1, D]
+    #       'goal_states' : [B, D] or [B, 1, D]
+    #
+    # Output:
+    #   f_theta: [B, T, D]  (per-waypoint update / vector field)
+
+    def forward(self, trajectories, timesteps, context=None):
+        B, T, D = trajectories.shape
+
+        t_emb = self.time_embed(timesteps.float().unsqueeze(-1))  # [B, C]
+
+        h = self.input_proj(trajectories)                         # [B, T, C]
+        h = h + self.pos_embed[:T].unsqueeze(0)                   # [B, T, C]
+        h = h + t_emb.unsqueeze(1)                                # [B, T, C]
+
+        # Start/goal conditioning injected into first/last waypoint tokens
+        if context is not None:
+            if "start_states" in context:
+                start_feat = self.start_embed(context["start_states"])
+                h[:, 0] = h[:, 0] + (start_feat.squeeze(1) if start_feat.ndim == 3 else start_feat)
+
+            if "goal_states" in context:
+                goal_feat = self.goal_embed(context["goal_states"])
+                h[:, -1] = h[:, -1] + (goal_feat.squeeze(1) if goal_feat.ndim == 3 else goal_feat)
+
+        h = self.transformer_layer(h)      # self-attention over the trajectory
+        for layer in self.layers:          # residual MLP blocks
+            h = h + layer(h)
+
+        f_theta = self.vector_head(h)      # [B, T, D]
+        return f_theta
+
+
 ```
 
 ### **Training Process**
-1. **Generate synthetic data**: Smooth racing trajectories with obstacles
-2. **Add noise**: Forward diffusion `x_t = √ᾱ_t x_0 + √(1-ᾱ_t) ε`
-3. **Train denoiser**: `Loss = ||ε - ∇E_θ(x_t)||²` (Equation 4)
-4. **Result**: Energy gradients point toward clean trajectories
+1. **Generate training trajectories** Closed-loop rollouts are generated using the simulator’s baseline controller on the elliptical track. These trajectories are dynamically feasible but not treated as expert or optimal demonstrations,
+2. **Add diffusion noise**: Gaussian noise is added to waypoint sequences according to a diffusion schedule `x_t = √ᾱ_t x_0 + √(1-ᾱ_t) ε`
+3. **Train refinement network**: The model is trained to predict a per-waypoint update field that is consistent with the refinement direction implied by the diffusion corruption, following a score-matching style objective.
+4. **Result**: The learned update field behaves like the gradient of an implicit potential, pointing corrupted trajectories toward smooth, collision-free paths.
 
 ### **Inference Process** 
-1. **Initialize**: Start near racing line instead of pure noise
-2. **Compose energies**: `E_total = E_model + w₁E_obstacles + w₂E_track + w₃E_smooth`
-3. **Optimize**: Follow energy gradients with stochastic updates
-4. **Refine**: Apply smoothing and enforce start/goal constraints
+1. **Initialize with warm start**: Trajectories are initialized near the racing line using fixed start and terminal anchor states, rather than from pure noise.
+2. **Compute total refinement direction**: `At each diffusion step, the learned update field is combined with analytic gradient terms for obstacle avoidance, track boundaries, and smoothness.
+3. **Iterative refinement**: Trajectories are updated using stochastic gradient steps while keeping the start and terminal anchor waypoints fixed
+4. **Refine**: The refinement process produces smooth, on-track trajectories that avoid obstacles without relying on a fixed, hand-designed cost function.
 
 ## 📊 **Training Pipeline Features**
 
 ### **🎛️ Training Script (`train_potential_diffusion.py`)**
-- **Comprehensive training** with periodic evaluation
-- **Training data visualization** - See what synthetic data looks like
-- **Progress tracking** - 6-panel dashboard with loss, success rate, smoothness
-- **Model checkpointing** - Regular saves + best model tracking
-- **Data export** - Training data saved as `.pkl` files
-- **Configurable** - All parameters adjustable via command line
+- Full training loop with periodic evaluation
+- Visualization of generated training trajectories
+- Tracking of loss and refinement quality metrics
+- Model checkpointing and best-model selection
+- Optional export of training data for analysis
+- Command-line configuration of hyperparameters
 
 ### **📈 Training Outputs**
 ```
@@ -139,7 +183,7 @@ checkpoints/
     ├── training_data_epoch_1000.pkl
     └── training_data_epoch_2000.pkl
 ```
-
+FIXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 ## 🎯 **Inference Pipeline Features**
 
 ### **🏎️ Built-in Racing Scenarios**
@@ -155,7 +199,7 @@ For each trajectory, the system computes:
 - **Quality metrics** - Smoothness (curvature), efficiency
 - **Safety metrics** - Minimum clearance, track violations
 
-### **🖼️ Professional Visualizations**
+### **🖼️ Track Visualizations**
 - **Track layout** with inner/outer boundaries and racing line
 - **Generated trajectories** with success/failure color coding
 - **Direction arrows** showing trajectory flow
@@ -164,14 +208,29 @@ For each trajectory, the system computes:
 
 ## ⚡ **Energy Composition**
 
+During inference, trajectory refinement is guided by a combination of learned and analytic energy terms. The total energy used for gradient-based updates is:
 ```python
-E_total = E_model + 8.0×E_obstacles + 2.0×E_track + 1.0×E_smooth
-```
+E_total = E_model 
+        + w_obs · E_obstacles 
+        + w_track · E_track 
+        + w_smooth · E_smooth
 
-- **E_model**: Learned racing preferences from training
-- **E_obstacles**: Exponential repulsion with configurable safety margin
-- **E_track**: Boundary violation penalties (inner + outer walls)
-- **E_smooth**: Acceleration magnitude penalty for realistic motion
+```
+where: 
+- E_model
+Implicit model energy derived from the diffusion network’s per-waypoint update field
+(computed as a squared norm of predicted updates)
+
+- E_obstacles
+Analytic obstacle avoidance term based on distance to obstacle centers, with a configurable safety margin
+
+- E_track
+Analytic penalty for violations of inner and outer track boundaries
+
+- E_smooth
+Regularization term penalizing large waypoint-to-waypoint deviations to encourage smooth trajectories
+
+The obstacle, track, and smoothness terms are not learned. They are combined with the model-derived energy during inference to stabilize refinement and enforce safety constraints.
 
 ## 🎛️ **Configuration & Tuning**
 
@@ -185,90 +244,18 @@ mid_track_ratio: 0.88        # Racing line (22m radius)
 trajectory_length: 500       # Number of waypoints
 ```
 
-### **Training Parameters**
-```python
-# Architecture
-hidden_dim: 128              # Model capacity
-num_layers: 4                # Network depth
-learning_rate: 2e-4          # Training rate
-
-# Data generation
-batch_size: 16               # Training batch size
-max_epochs: 2000             # Training duration
-```
-
-### **Inference Parameters**
-```python
-# Energy weights (adjustable in code)
-obstacle_weight: 8.0         # Avoidance strength
-track_weight: 2.0            # Boundary enforcement
-smoothness_weight: 1.0       # Motion quality
-
-# Optimization
-num_steps: 50                # Diffusion steps (quality vs speed)
-safety_margin: 2.5           # Obstacle clearance distance
-```
-
 ## 🔬 **Model Details vs Paper**
 
-| Component | Paper | Our Implementation |
-|-----------|-------|-------------------|
-| **Backbone** | U-Net + Transformer | MLP with residuals |
-| **Scale** | 48 horizon, 512 batch, 2M iter | 500 horizon, 16 batch, 2K iter |
-| **Energy** | `E_L2 = ½||f_θ(x,t)||²` | ✅ Same L2 parameterization |
-| **Training** | `||ε - ∇E_θ||²` | ✅ Same denoising objective |
-| **Sampling** | `q^{s-1} = q^s - γε + ξ` | ✅ Same optimization process |
 
-### **Key Adaptations for Racing**
-- **Simplified architecture** for faster experimentation
-- **Racing-specific initialization** (near racing line vs pure noise)
-- **Track-aware energy functions** (elliptical boundaries)
-- **Racing-quality post-processing** (smoothing for realistic motion)
+| Component | Luo et al. (ICML 2024) | Our Implementation |
+|---------|------------------------|-------------------|
+| Backbone | U-Net + Transformer | Residual MLP-based trajectory network |
+| Training scale | 48 horizon, 512 batch, ~2M iterations | 500 horizon, 16 batch, ~2K iterations |
+| Energy form | \( E_{L2} = \tfrac12 \lVert f_\theta(x,t) \rVert^2 \) | Same L2-based energy construction |
+| Training objective | Score-matching denoising | Score-matching style denoising objective |
+| Sampling | Gradient-based diffusion refinement | Gradient-based refinement with warm start and analytic constraints |
+y
 
-## 📈 **Expected Performance**
-
-### **Success Metrics** (after proper training)
-- ✅ **90%+ success rate** on four_corners and mixed_walls
-- ✅ **Smooth racing lines** with realistic curvature
-- ✅ **Safe obstacle clearance** (>0.5m minimum distance)
-- ✅ **Track compliance** (staying within boundaries)
-
-### **Training Convergence**
-- **Initial epochs (0-200)**: Model learns basic track structure
-- **Middle epochs (200-1000)**: Develops obstacle avoidance
-- **Final epochs (1000-2000)**: Refines smoothness and racing quality
-
-## 🔧 **Customization Examples**
-
-### **Adding Custom Scenarios**
-```python
-# In infer_potential_diffusion.py, add to create_racing_scenarios()
-scenarios['custom'] = {
-    'name': 'My Custom Scenario',
-    'description': 'Custom obstacle layout',
-    'start_states': torch.tensor([[20.0, 5.0]]),
-    'goal_states': torch.tensor([[20.0, 5.0]]),
-    'obstacles': torch.tensor([[[10.0, 8.0, 1.5], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]]),
-    'obstacle_mask': torch.tensor([[True, False, False]])
-}
-```
-
-### **Tuning Energy Weights**
-```python
-# In potential_based_diffusion.py, modify _compute_obstacle_energy weights
-total_energy = (model_energy + 
-               5.0 * obstacle_energy +    # Reduce for closer passes
-               3.0 * track_energy +       # Increase for stricter boundaries
-               2.0 * smoothness_energy)   # Increase for smoother motion
-```
-
-### **Custom Training Data**
-```python
-# Modify create_potential_training_data() for different track layouts
-# - Change racing_radius_x/y for different track sizes
-# - Adjust obstacle placement strategy
-# - Modify smoothing parameters for different motion styles
-```
 
 ## 🐛 **Troubleshooting**
 
