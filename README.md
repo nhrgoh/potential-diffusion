@@ -179,9 +179,68 @@ trajectory_length: 500       # Number of waypoints
 y
 
 
-**Evaluate with visualization:**
+## Usage
+
+### Training
+
+Train a potential-based diffusion model for racing trajectory generation:
 ```bash
-python infer_potential_diffusion.py --model ./checkpoints_circle/trained_model.pt --visualize --scenario all
+python train_potential_diffusion.py \
+    --epochs 200 \
+    --batch_size 16 \
+    --lr 2e-4 \
+    --num_obstacles 3 \
+    --major_axis 1.5 \
+    --minor_axis 0.8 \
+    --save_dir ./checkpoints_ellipse
+```
+
+**Arguments:**
+| Argument | Description | Default |
+|----------|-------------|---------|
+| `--epochs` | Number of training epochs | 2000 |
+| `--batch_size` | Training batch size | 16 |
+| `--lr` | Learning rate | 2e-4 |
+| `--num_obstacles` | Number of obstacles per training sample | 3 |
+| `--major_axis` | Obstacle major axis (use same as minor for circles) | 1.0 |
+| `--minor_axis` | Obstacle minor axis (use same as major for circles) | 1.0 |
+| `--save_dir` | Directory to save checkpoints | ./checkpoints |
+
+### Inference
+
+Generate trajectories using a trained model:
+```bash
+python infer_potential_diffusion.py \
+    --model ./checkpoints_circle/trained_model.pt \
+    --scenario single_obstacle \
+    --num_obstacles 5 \
+    --major_axis 1.5 \
+    --minor_axis 0.8 \
+    --visualize \
+    --save_dir ./results_circle
+```
+
+**Arguments:**
+| Argument | Description | Default |
+|----------|-------------|---------|
+| `--model` | Path to trained model checkpoint | (required) |
+| `--scenario` | Test scenario: `single_obstacle`, `double_obstacle`, `three_spread`, `slalom`, `dense_field`, `safe_test`, or `all` | all |
+| `--num_obstacles` | Number of obstacles for evaluation | 3 |
+| `--major_axis` | Obstacle major axis | 1.0 |
+| `--minor_axis` | Obstacle minor axis | 1.0 |
+| `--visualize` | Save trajectory visualizations | False |
+| `--save_dir` | Directory to save results | ./results |
+
+### Examples
+
+**Train on circular obstacles:**
+```bash
+python train_potential_diffusion.py --major_axis 1.0 --minor_axis 1.0 --save_dir ./checkpoints_circle
+```
+
+**Train on elliptical obstacles:**
+```bash
+python train_potential_diffusion.py --major_axis 1.5 --minor_axis 0.8 --save_dir ./checkpoints_ellipse
 ```
 
 ## 📚 **References & Related Work**
