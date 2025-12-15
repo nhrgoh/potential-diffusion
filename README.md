@@ -21,71 +21,7 @@ This allows composable constraint handling by combining multiple energy terms.
 ```bash
 # Clone or download the repository
 # Install dependencies
-pip install torch numpy matplotlib tqdm
-```
-
-### **🏃‍♂️ Step 1: Quick Demo (2-3 minutes)**
-```bash
-# Verify everything works with a quick demo
-python quick_demo.py
-```
-This runs 200 epochs of training and immediately shows trajectory generation results.
-
-### **🏋️‍♂️ Step 2: Full Training**
-```bash
-# Basic full training (2000 epochs, ~30-60 minutes)
-python train_potential_diffusion.py
-
-# Advanced training with custom parameters
-python train_potential_diffusion.py \
-    --epochs 5000 \
-    --batch_size 32 \
-    --lr 1e-4 \
-    --save_dir ./my_training \
-    --eval_interval 100 \
-    --checkpoint_interval 250
-```
-
-### **🎯 Step 3: Inference with Trained Model**
-```bash
-# Run all scenarios with professional visualizations
-python infer_potential_diffusion.py \
-    --model ./checkpoints/trained_model.pt \
-    --visualize \
-    --save_dir ./results
-
-# Run specific scenario
-python infer_potential_diffusion.py \
-    --model ./checkpoints/best_model.pt \
-    --scenario four_corners \
-    --visualize
-
-# Test multiple scenarios quickly
-python infer_potential_diffusion.py \
-    --model ./checkpoints/trained_model.pt \
-    --scenario mixed_walls \
-    --num_steps 30
-```
-
-## 📁 **Complete File Structure**
-
-```
-potential_diffusion/
-├── config.py                      # Track configuration & parameters
-├── potential_based_diffusion.py   # Core model architecture  
-├── quick_demo.py                  # Quick test (3min train+test)
-├── train_potential_diffusion.py   # Full training pipeline
-├── infer_potential_diffusion.py   # Professional inference
-├── requirements.txt               # Dependencies
-├── README.md                     # This file
-└── outputs/                      # Generated results
-    ├── checkpoints/              # Trained models
-    │   ├── trained_model.pt      # Final model
-    │   ├── best_model.pt         # Best performing model
-    │   └── training_data/        # Exported training data
-    └── results/                  # Inference results
-        ├── *_results.png         # Visualizations
-        └── *_results.json        # Detailed metrics
+pip install -r requirements.txt
 ```
 
 ## 🏗️ **Architecture**
@@ -225,68 +161,74 @@ safety_margin: 2.5           # Obstacle clearance distance
 - **Track-aware energy functions** (elliptical boundaries)
 - **Racing-quality post-processing** (smoothing for realistic motion)
 
-## 📈 **Expected Performance**
+## Usage
 
-### **Success Metrics** (after proper training)
-- ✅ **90%+ success rate** on four_corners and mixed_walls
-- ✅ **Smooth racing lines** with realistic curvature
-- ✅ **Safe obstacle clearance** (>0.5m minimum distance)
-- ✅ **Track compliance** (staying within boundaries)
+### Training
 
-### **Training Convergence**
-- **Initial epochs (0-200)**: Model learns basic track structure
-- **Middle epochs (200-1000)**: Develops obstacle avoidance
-- **Final epochs (1000-2000)**: Refines smoothness and racing quality
-
-## 🔧 **Customization Examples**
-
-### **Adding Custom Scenarios**
-```python
-# In infer_potential_diffusion.py, add to create_racing_scenarios()
-scenarios['custom'] = {
-    'name': 'My Custom Scenario',
-    'description': 'Custom obstacle layout',
-    'start_states': torch.tensor([[20.0, 5.0]]),
-    'goal_states': torch.tensor([[20.0, 5.0]]),
-    'obstacles': torch.tensor([[[10.0, 8.0, 1.5], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]]),
-    'obstacle_mask': torch.tensor([[True, False, False]])
-}
+Train a potential-based diffusion model for racing trajectory generation:
+```bash
+python train_potential_diffusion.py \
+    --epochs 200 \
+    --batch_size 16 \
+    --lr 2e-4 \
+    --num_obstacles 3 \
+    --major_axis 1.5 \
+    --minor_axis 0.8 \
+    --save_dir ./checkpoints_ellipse
 ```
 
-### **Tuning Energy Weights**
-```python
-# In potential_based_diffusion.py, modify _compute_obstacle_energy weights
-total_energy = (model_energy + 
-               5.0 * obstacle_energy +    # Reduce for closer passes
-               3.0 * track_energy +       # Increase for stricter boundaries
-               2.0 * smoothness_energy)   # Increase for smoother motion
+**Arguments:**
+| Argument | Description | Default |
+|----------|-------------|---------|
+| `--epochs` | Number of training epochs | 2000 |
+| `--batch_size` | Training batch size | 16 |
+| `--lr` | Learning rate | 2e-4 |
+| `--num_obstacles` | Number of obstacles per training sample | 3 |
+| `--major_axis` | Obstacle major axis (use same as minor for circles) | 1.0 |
+| `--minor_axis` | Obstacle minor axis (use same as major for circles) | 1.0 |
+| `--save_dir` | Directory to save checkpoints | ./checkpoints |
+
+### Inference
+
+Generate trajectories using a trained model:
+```bash
+python infer_potential_diffusion.py \
+    --model ./checkpoints_circle/trained_model.pt \
+    --scenario single_obstacle \
+    --num_obstacles 5 \
+    --major_axis 1.5 \
+    --minor_axis 0.8 \
+    --visualize \
+    --save_dir ./results_circle
 ```
 
-### **Custom Training Data**
-```python
-# Modify create_potential_training_data() for different track layouts
-# - Change racing_radius_x/y for different track sizes
-# - Adjust obstacle placement strategy
-# - Modify smoothing parameters for different motion styles
+**Arguments:**
+| Argument | Description | Default |
+|----------|-------------|---------|
+| `--model` | Path to trained model checkpoint | (required) |
+| `--scenario` | Test scenario: `single_obstacle`, `double_obstacle`, `three_spread`, `slalom`, `dense_field`, `safe_test`, or `all` | all |
+| `--num_obstacles` | Number of obstacles for evaluation | 3 |
+| `--major_axis` | Obstacle major axis | 1.0 |
+| `--minor_axis` | Obstacle minor axis | 1.0 |
+| `--visualize` | Save trajectory visualizations | False |
+| `--save_dir` | Directory to save results | ./results |
+
+### Examples
+
+**Train on circular obstacles:**
+```bash
+python train_potential_diffusion.py --major_axis 1.0 --minor_axis 1.0 --save_dir ./checkpoints_circle
 ```
 
-## 🐛 **Troubleshooting**
+**Train on elliptical obstacles:**
+```bash
+python train_potential_diffusion.py --major_axis 1.5 --minor_axis 0.8 --save_dir ./checkpoints_ellipse
+```
 
-### **Training Issues**
-- **Loss not decreasing**: Try lower learning rate (1e-4), increase batch size
-- **Training unstable**: Check gradient clipping (max_norm=1.0)
-- **Poor convergence**: Increase epochs or adjust energy weights
-
-### **Inference Issues** 
-- **Trajectories too conservative**: Reduce obstacle_weight (5.0 instead of 8.0)
-- **Trajectories off-track**: Increase track_weight (5.0 instead of 2.0)
-- **Jerky motion**: Increase smoothness_weight (2.0 instead of 1.0)
-- **Poor obstacle avoidance**: Increase num_steps (100 instead of 50)
-
-### **Performance Issues**
-- **Training slow**: Reduce batch_size or trajectory_length
-- **Inference slow**: Reduce num_steps or use CPU for small models
-- **Memory issues**: Reduce batch_size and trajectory_length
+**Evaluate with visualization:**
+```bash
+python infer_potential_diffusion.py --model ./checkpoints_circle/trained_model.pt --visualize --scenario all
+```
 
 ## 📚 **References & Related Work**
 
