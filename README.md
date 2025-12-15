@@ -105,7 +105,7 @@ checkpoints/
     ├── training_data_epoch_1000.pkl
     └── training_data_epoch_2000.pkl
 ```
-FIXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+
 ## 🎯 **Inference Pipeline Features**
 
 ### **🏎️ Built-in Racing Scenarios**
@@ -176,7 +176,6 @@ trajectory_length: 500       # Number of waypoints
 | Energy form | \( E_{L2} = \tfrac12 \lVert f_\theta(x,t) \rVert^2 \) | Same L2-based energy construction |
 | Training objective | Score-matching denoising | Score-matching style denoising objective |
 | Sampling | Gradient-based diffusion refinement | Gradient-based refinement with warm start and analytic constraints |
-y
 
 
 ## Usage
