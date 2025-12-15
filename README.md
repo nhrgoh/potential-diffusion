@@ -23,85 +23,7 @@ Interpretation:
 ```bash
 # Clone or download the repository
 # Install dependencies
-pip install torch numpy matplotlib tqdm
-```
-
-### **🏃‍♂️ Step 1: Quick Demo (2-3 minutes)**
-```bash
-# Verify everything works with a quick demo
-python quick_demo.py
-```
-This runs 200 epochs of training and immediately shows trajectory generation results.
-
-### **🏋️‍♂️ Step 2: Full Training**
-```bash
-# Basic full training (2000 epochs, ~30-60 minutes)
-python train_potential_diffusion.py
-
-# Advanced training with custom parameters
-python train_potential_diffusion.py \
-    --epochs 5000 \
-    --batch_size 32 \
-    --lr 1e-4 \
-    --save_dir ./my_training \
-    --eval_interval 100 \
-    --checkpoint_interval 250
-```
-
-### **🎯 Step 3: Inference with Trained Model**
-```bash
-# Run all scenarios with professional visualizations
-python infer_potential_diffusion.py \
-    --model ./checkpoints/trained_model.pt \
-    --visualize \
-    --save_dir ./results
-
-# Run specific scenario
-python infer_potential_diffusion.py \
-    --model ./checkpoints/best_model.pt \
-    --scenario four_corners \
-    --visualize
-
-# Test multiple scenarios quickly
-python infer_potential_diffusion.py \
-    --model ./checkpoints/trained_model.pt \
-    --scenario mixed_walls \
-    --num_steps 30
-```
-
-## 📁 **Complete File Structure**
-
-```
-potential_diffusion/
-├── config.py                       # Track configuration & parameters
-├── potential_based_diffusion.py    # Core model architecture  
-├── quick_demo.py                   # Quick test (3min train+test)
-├── train_potential_diffusion.py    # Full training pipeline
-├── infer_potential_diffusion.py    # Professional inference
-├── requirements.txt                # Dependencies
-├── README.md                       # This file
-├──simulator
-    ├──core
-    │   ├── config.py               # Simulator Configuration
-    │   ├── dynamics.py             # Bicycle-model dynamics with low-level controller
-    │   ├── geometry.py             # Track geometry 
-    │   ├── potential_field.py      # Potential field components: baseline raceline guidance planner
-    │   └── simulator.py            # Closed-loop simulator wrapper 
-    ├── envs
-       └── elliptical_track_env.py # Gym-like wrapper around the closed-loop simulator
-    ├── scripts
-        └── run_ellipitacal_demo.py # Demo showing simulator enviornment
-    ├── utils
-    │    ├── timing.py              # Lap timing helper
-    │    └── visualization.py       # Matplotlib visualizer and animator for simulation
-└── outputs/                        # Generated results
-    ├── checkpoints/                # Trained models
-    │   ├── trained_model.pt        # Final model
-    │   ├── best_model.pt           # Best performing model
-    │   └── training_data/          # Exported training data
-    └── results/                    # Inference results
-        ├── *_results.png           # Visualizations
-        └── *_results.json          # Detailed metrics
+pip install -r requirements.txt
 ```
 
 ## 🏗️ **Architecture**
@@ -257,23 +179,10 @@ trajectory_length: 500       # Number of waypoints
 y
 
 
-## 🐛 **Troubleshooting**
-
-### **Training Issues**
-- **Loss not decreasing**: Try lower learning rate (1e-4), increase batch size
-- **Training unstable**: Check gradient clipping (max_norm=1.0)
-- **Poor convergence**: Increase epochs or adjust energy weights
-
-### **Inference Issues** 
-- **Trajectories too conservative**: Reduce obstacle_weight (5.0 instead of 8.0)
-- **Trajectories off-track**: Increase track_weight (5.0 instead of 2.0)
-- **Jerky motion**: Increase smoothness_weight (2.0 instead of 1.0)
-- **Poor obstacle avoidance**: Increase num_steps (100 instead of 50)
-
-### **Performance Issues**
-- **Training slow**: Reduce batch_size or trajectory_length
-- **Inference slow**: Reduce num_steps or use CPU for small models
-- **Memory issues**: Reduce batch_size and trajectory_length
+**Evaluate with visualization:**
+```bash
+python infer_potential_diffusion.py --model ./checkpoints_circle/trained_model.pt --visualize --scenario all
+```
 
 ## 📚 **References & Related Work**
 
